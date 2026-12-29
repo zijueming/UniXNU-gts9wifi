@@ -233,8 +233,6 @@ jobs:
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/mesa-work
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
-            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-tu-macos27
-            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-compiler-host
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/native-metal-air-seed-macos27
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/data.dbr
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/inputs.json
@@ -252,8 +250,6 @@ jobs:
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/mesa-work
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
-            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-tu-macos27
-            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-compiler-host
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/native-metal-air-seed-macos27
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/data.dbr
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/inputs.json
@@ -305,6 +301,8 @@ jobs:
           CHIP_SEED: ${{ inputs.unique_chip_id }}
         run: |
           WORK="out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos"
+          # Always regenerate Meson build dirs + sibling .cross file cleanly (~25s)
+          rm -rf "$WORK/tree/build/mesa-tu-macos27" "$WORK/tree/build/mesa-compiler-host" "$WORK/tree/build/mesa-tu-macos27.cross"
           INIT_FLAG=()
           if [ ! -f "$WORK/runtime/data.dbr" ]; then
             INIT_FLAG=(--init-data)
@@ -379,8 +377,6 @@ jobs:
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/mesa-work
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
-            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-tu-macos27
-            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-compiler-host
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/native-metal-air-seed-macos27
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/data.dbr
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/inputs.json
