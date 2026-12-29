@@ -157,6 +157,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
+      - name: Dump Mach-O fixup imports on failure
+        if: failure()
+        run: |
+          KBIN="UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+          if [ -f "$KBIN" ]; then
+            xcrun dyld_info -fixups "$KBIN" | head -n 60 || true
+            xcrun nm -gu "$KBIN" || true
+          fi
+
       - name: Save XNU & feeds cache
         if: always()
         uses: actions/cache/save@v4
