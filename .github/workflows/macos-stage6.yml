@@ -139,7 +139,29 @@ jobs:
           path: |
             UniXNU/out/feeds
 
-      - name: Restore Stage 6 XNU & NativeMetal cache
+      - name: Restore Stage 6 XNU & NativeMetal cache (M-chip arm64 shared)
+        if: matrix.runner != 'macos-26-intel'
+        uses: actions/cache/restore@v4
+        with:
+          key: gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-${{ github.run_id }}
+          restore-keys: |
+            gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-
+            gts9wifi-macos27-stage6-16k-macos-latest-
+            gts9wifi-macos27-stage6-16k-macos-26-
+          path: |
+            NativeMetal/target
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/mesa-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-compiler-host
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/native-metal-air-seed-macos27
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/data.dbr
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/inputs.json
+
+      - name: Restore Stage 6 XNU & NativeMetal cache (Intel host isolated)
+        if: matrix.runner == 'macos-26-intel'
         uses: actions/cache/restore@v4
         with:
           key: gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-${{ github.run_id }}
@@ -163,19 +185,31 @@ jobs:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           [ -n "$ARTIFACT_KEY" ] || { echo "ARTIFACT_KEY secret missing" >&2; exit 1; }
+          # Fetch exact pinned board driver revisions matching package/ ABI (keeping custom ShengUfs -> "unixnu" intact)
+          fetch_board_driver() {
+            local name="$1"
+            local sha="$2"
+            local dst="../device/drivers/$name"
+            rm -rf "$dst"
+            mkdir -p "$dst"
+            git -C "$dst" init -q
+            git -C "$dst" fetch -q --depth 1 "https://github.com/UniXNU/${name}.git" "$sha"
+            git -C "$dst" checkout -q --detach FETCH_HEAD
+          }
+          fetch_board_driver Ath12kWifi        247804bdb864f8ac7c7f3f105ed00954ebaae171 &
+          fetch_board_driver QcaBluetooth      2e10ce0cb3282d24ba511dc3ac11b9d108ec2073 &
+          fetch_board_driver QcomDwc3          61dec8a73bf578217fca406339cb4948a5466fa8 &
+          fetch_board_driver QcomIris          d037ff989b174053979275f0cb444811fa397c86 &
+          fetch_board_driver ShengHidInput     57ad33add7ec79c129c0c657307e009c2f09ff3a &
+          fetch_board_driver ShengNovatekTouch 3a7a0be1334fbebaea5081400e2d5481de4a26b4 &
+          fetch_board_driver ShengPreflight    9cfc8d2c8d77f2008ba228fa6eff83d2c7ab7fd2 &
+          wait
+          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
+
           ./unixnu defconfig gts9wifi_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           ./unixnu tree --os macos-27
           TREE="$(pwd)/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree"
-          for d in Ath12kWifi QcaBluetooth QcomDwc3 QcomIris ShengHidInput ShengNovatekTouch ShengPreflight; do
-            if [ ! -e "../device/drivers/$d" ] && [ -e "$TREE/drivers/$d" ]; then
-              REAL_TARGET="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$TREE/drivers/$d")"
-              ln -sfn "$REAL_TARGET" "../device/drivers/$d"
-            fi
-          done
-          if [ ! -d "$TREE/drivers/Ath12kWifi/deps/linux" ]; then
-            python3 "$TREE/drivers/Ath12kWifi/tools/fetch-sources.py"
-          fi
           mkdir -p "$TREE/.cache/firmware/gts9wifi-gpu"
           OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
           "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:ARTIFACT_KEY \
