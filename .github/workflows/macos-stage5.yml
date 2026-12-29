@@ -21,7 +21,11 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -80,8 +84,8 @@ jobs:
         id: xnu-cache
         uses: actions/cache/restore@v4
         with:
-          key: gts9wifi-macos27-stage5-16k-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: gts9wifi-macos27-stage5-16k-${{ runner.os }}-
+          key: gts9wifi-macos27-stage5-16k-${{ matrix.runner }}-${{ github.run_id }}
+          restore-keys: gts9wifi-macos27-stage5-16k-${{ matrix.runner }}-
           path: |
             UniXNU/out/feeds
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
@@ -132,7 +136,7 @@ jobs:
         if: steps.build-payload.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: gts9wifi-stage5-encrypted
+          name: gts9wifi-stage5-encrypted-${{ matrix.runner }}
           path: stage_upload/
           compression-level: 0
           retention-days: 1
@@ -141,7 +145,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gts9wifi-stage5-logs
+          name: gts9wifi-stage5-logs-${{ matrix.runner }}
           path: UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/logs/*.log
           if-no-files-found: warn
           retention-days: 1
@@ -150,7 +154,7 @@ jobs:
         if: always() && steps.build-kernel.outcome == 'success'
         uses: actions/cache/save@v4
         with:
-          key: gts9wifi-macos27-stage5-16k-${{ runner.os }}-${{ github.run_id }}
+          key: gts9wifi-macos27-stage5-16k-${{ matrix.runner }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
