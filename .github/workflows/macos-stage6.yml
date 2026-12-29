@@ -125,40 +125,28 @@ jobs:
             LLVM_BIN_DIR="$(brew --prefix llvm)/bin"
             BISON_BIN_DIR="$(brew --prefix bison)/bin"
           else
-            # On macos-26-intel, pour prebuilt Sequoia/Sonoma x86_64 bottles directly (0s source compile!)
-            pour_intel_bottle() {
-              local pkg="$1"
-              local bfile=""
-              brew fetch --retry --bottle-tag=sequoia "$pkg" >/dev/null 2>&1 || \
-              brew fetch --retry --bottle-tag=sonoma "$pkg" >/dev/null 2>&1 || true
-              bfile="$(brew --cache --bottle-tag=sequoia "$pkg" 2>/dev/null || true)"
-              [ -f "$bfile" ] || bfile="$(brew --cache --bottle-tag=sonoma "$pkg" 2>/dev/null || true)"
-              if [ -n "$bfile" ] && [ -f "$bfile" ]; then
-                echo "Pouring prebuilt x86_64 bottle for $pkg ($bfile)"
-                HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install --ignore-dependencies "$bfile"
-              else
-                echo "Fallback brew install for $pkg"
-                brew install "$pkg"
-              fi
-            }
-            command -v cmake >/dev/null 2>&1 || pour_intel_bottle cmake
-            command -v ninja >/dev/null 2>&1 || pour_intel_bottle ninja
-            if ! command -v zstd >/dev/null 2>&1; then
-              pour_intel_bottle lz4
-              pour_intel_bottle xz
-              pour_intel_bottle zstd
+            # On macos-26-intel, cmake/ninja/zstd/openssl@3 are already preinstalled!
+            # Build tiny pure-C dtc & mtools (& bison if <3.7) directly in ~15s without Homebrew source dependency trees!
+            mkdir -p "$HOME/.cargo/bin" /tmp/host-tools-src
+            NCPU="$(sysctl -n hw.ncpu || echo 4)"
+
+            if ! command -v dtc >/dev/null 2>&1 || ! command -v fdtget >/dev/null 2>&1; then
+              python3 -m pip install --quiet meson
+              git clone --depth 1 --branch v1.7.2 https://github.com/dgibson/dtc.git /tmp/host-tools-src/dtc
+              meson setup /tmp/host-tools-src/dtc-build /tmp/host-tools-src/dtc \
+                --prefix="$HOME/.cargo" -Dyaml=disabled -Dpython=disabled -Dtools=true -Dtests=false
+              ninja -C /tmp/host-tools-src/dtc-build install
             fi
-            if [ ! -x "$BREW_PREFIX/opt/openssl@3/bin/openssl" ]; then
-              pour_intel_bottle ca-certificates || true
-              pour_intel_bottle openssl@3
+
+            if ! command -v mformat >/dev/null 2>&1 || ! command -v mcopy >/dev/null 2>&1; then
+              curl -fsSL "https://ftpmirror.gnu.org/gnu/mtools/mtools-4.0.48.tar.gz" -o /tmp/host-tools-src/mtools.tar.gz
+              mkdir -p /tmp/host-tools-src/mtools
+              tar -xzf /tmp/host-tools-src/mtools.tar.gz -C /tmp/host-tools-src/mtools --strip-components=1
+              (cd /tmp/host-tools-src/mtools && ./configure --quiet --prefix="$HOME/.cargo" --without-x && make -s -j"$NCPU" && make -s install)
             fi
-            if ! command -v dtc >/dev/null 2>&1; then
-              pour_intel_bottle libyaml
-              pour_intel_bottle dtc
-            fi
-            command -v mformat >/dev/null 2>&1 || pour_intel_bottle mtools
+
             BISON_OK=0
-            for bc in "$BREW_PREFIX/opt/bison/bin/bison" "$(command -v bison || true)"; do
+            for bc in "$BREW_PREFIX/opt/bison/bin/bison" "$HOME/.cargo/bin/bison" "$(command -v bison || true)"; do
               if [ -n "$bc" ] && [ -x "$bc" ]; then
                 bver=$("$bc" --version | head -n1 | grep -Eo '[0-9]+\.[0-9]+' | head -n1 || echo "0.0")
                 bmaj=${bver%%.*}; bmin=${bver#*.}
@@ -170,13 +158,16 @@ jobs:
               fi
             done
             if [ "$BISON_OK" != 1 ]; then
-              pour_intel_bottle bison
-              BISON_BIN_DIR="$BREW_PREFIX/opt/bison/bin"
+              curl -fsSL "https://ftpmirror.gnu.org/gnu/bison/bison-3.8.2.tar.gz" -o /tmp/host-tools-src/bison.tar.gz
+              mkdir -p /tmp/host-tools-src/bison
+              tar -xzf /tmp/host-tools-src/bison.tar.gz -C /tmp/host-tools-src/bison --strip-components=1
+              (cd /tmp/host-tools-src/bison && ./configure --quiet --prefix="$HOME/.cargo" --disable-nls && make -s -j"$NCPU" && make -s install)
+              BISON_BIN_DIR="$HOME/.cargo/bin"
             fi
+            rm -rf /tmp/host-tools-src
 
             if ! command -v ipsw >/dev/null 2>&1; then
               curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" -o /tmp/ipsw.tar.gz
-              mkdir -p "$HOME/.cargo/bin"
               tar -xzf /tmp/ipsw.tar.gz -C "$HOME/.cargo/bin" ipsw
               chmod +x "$HOME/.cargo/bin/ipsw"
               rm -f /tmp/ipsw.tar.gz
@@ -193,6 +184,19 @@ jobs:
             ln -sfn "$(xcrun -f clang)" "$FAKE_LLVM_KEG/clang"
             ln -sfn "$BREW_CELLAR/llvm/21.0.0" "$BREW_PREFIX/opt/llvm"
             LLVM_BIN_DIR="$BREW_PREFIX/opt/llvm/bin"
+
+            if ! "$(brew --prefix llvm 2>/dev/null)/bin/llvm-objcopy" --version >/dev/null 2>&1; then
+              REAL_BREW="$(command -v brew)"
+              cat > "$HOME/.cargo/bin/brew" <<EOF
+          #!/usr/bin/env bash
+          if [ "\${1:-}" = "--prefix" ] && [ "\${2:-}" = "llvm" ]; then
+            echo "$BREW_PREFIX/opt/llvm"
+            exit 0
+          fi
+          exec "$REAL_BREW" "\$@"
+          EOF
+              chmod +x "$HOME/.cargo/bin/brew"
+            fi
           fi
 
           echo "$BISON_BIN_DIR" >> "$GITHUB_PATH"
