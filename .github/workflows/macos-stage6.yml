@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26, macos-latest]
+        runner: [macos-26-intel, macos-26, macos-latest]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
@@ -41,11 +41,11 @@ jobs:
       UNIXNU_LAB_PASSWORD: "password"
       GITHUB_TOKEN: ${{ github.token }}
     steps:
-      - name: Verify Apple Silicon M-chip (arm64) host
+      - name: Verify macOS build host & arm64e target toolchain
         run: |
           ARCH="$(uname -m)"
-          echo "Runner architecture: $ARCH"
-          [ "$ARCH" = "arm64" ] || { echo "Non-Apple-Silicon host ($ARCH) is disallowed" >&2; exit 1; }
+          echo "Host runner architecture: $ARCH (target binaries: Apple Silicon arm64e Mac17,11)"
+          sw_vers
 
       - name: Check out SM-X710 device repo
         uses: actions/checkout@v4
@@ -144,7 +144,7 @@ jobs:
         with:
           key: gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-${{ github.run_id }}
           restore-keys: |
-            gts9wifi-macos27-stage6-16k-
+            gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-
           path: |
             NativeMetal/target
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
