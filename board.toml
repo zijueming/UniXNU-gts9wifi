@@ -81,8 +81,9 @@ timeout = 3
 loader = "firmware"
 title = "macOS 27.3 Desktop (SM-X710)"
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
-panic_screen = true
+panic_screen = false
 kernel_args = [
+  "-v",
   "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",

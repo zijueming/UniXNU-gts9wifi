@@ -89,6 +89,7 @@ jobs:
           [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found under /Applications" >&2; exit 1; }
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version | head -n 1 | grep -Eq '^Xcode 26\.' || { echo "Xcode 26.x is required for macOS 27.3 SDK" >&2; exit 1; }
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-version
 
@@ -121,7 +122,7 @@ jobs:
           rustup default "$RUST_CHANNEL"
 
           if [ "$ARCH" = "arm64" ]; then
-            brew install dtc llvm cmake mtools ninja bison pkgconf blacktop/tap/ipsw unifdef zstd openssl@3
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf glslang blacktop/tap/ipsw unifdef zstd openssl@3
             LLVM_BIN_DIR="$(brew --prefix llvm)/bin"
             BISON_BIN_DIR="$(brew --prefix bison)/bin"
           else
@@ -178,9 +179,13 @@ jobs:
             [ -n "$RUST_LLVM_BIN" ] || { echo "rustup llvm-tools-preview bin dir not found" >&2; exit 1; }
             FAKE_LLVM_KEG="$BREW_CELLAR/llvm/21.0.0/bin"
             mkdir -p "$FAKE_LLVM_KEG" "$BREW_PREFIX/opt"
-            for tool in llvm-objcopy llvm-nm llvm-ar llvm-strip; do
-              [ -x "$RUST_LLVM_BIN/$tool" ] && ln -sfn "$RUST_LLVM_BIN/$tool" "$FAKE_LLVM_KEG/$tool"
+            for tool_path in "$RUST_LLVM_BIN"/llvm-*; do
+              [ -x "$tool_path" ] && ln -sfn "$tool_path" "$FAKE_LLVM_KEG/$(basename "$tool_path")"
             done
+            if [ -x "$RUST_LLVM_BIN/rust-lld" ]; then
+              ln -sfn "$RUST_LLVM_BIN/rust-lld" "$FAKE_LLVM_KEG/ld.lld"
+              ln -sfn "$RUST_LLVM_BIN/rust-lld" "$FAKE_LLVM_KEG/lld"
+            fi
             ln -sfn "$(xcrun -f clang)" "$FAKE_LLVM_KEG/clang"
             ln -sfn "$BREW_CELLAR/llvm/21.0.0" "$BREW_PREFIX/opt/llvm"
             LLVM_BIN_DIR="$BREW_PREFIX/opt/llvm/bin"
@@ -196,16 +201,33 @@ jobs:
           echo "$BISON_BIN_DIR" >> "$GITHUB_PATH"
           echo "$LLVM_BIN_DIR" >> "$GITHUB_PATH"
           echo "LLVM_BIN_DIR=$LLVM_BIN_DIR" >> "$GITHUB_ENV"
+          export PATH="$BISON_BIN_DIR:$LLVM_BIN_DIR:$HOME/.cargo/bin:$PATH"
+          if ! command -v glslangValidator >/dev/null 2>&1; then
+            mkdir -p "$HOME/.cargo/bin"
+            curl -fsSL "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" -o /tmp/glslang.tar.gz
+            tar -xzf /tmp/glslang.tar.gz -C "$HOME/.cargo" bin/glslang bin/glslangValidator
+            chmod +x "$HOME/.cargo/bin/glslang"
+            rm -f /tmp/glslang.tar.gz
+          fi
           if ! command -v unifdef >/dev/null 2>&1; then
             XCODE_UNIFDEF="$(xcrun -f unifdef 2>/dev/null || true)"
             if [ -n "$XCODE_UNIFDEF" ] && [ -x "$XCODE_UNIFDEF" ]; then
               ln -sfn "$XCODE_UNIFDEF" "$HOME/.cargo/bin/unifdef"
             elif [ -d "$(brew --prefix unifdef 2>/dev/null)/bin" ]; then
               echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+              export PATH="$(brew --prefix unifdef)/bin:$PATH"
             fi
           fi
+          for req_tool in dtc fdtget fdtput mformat mcopy bison glslangValidator ipsw unifdef zstd cmake ninja codesign hdiutil diskutil plutil; do
+            command -v "$req_tool" >/dev/null 2>&1 || { echo "Missing required host tool: $req_tool" >&2; exit 1; }
+          done
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
+          [ -x "$OPENSSL_BIN" ] || { echo "Missing openssl@3 binary at $OPENSSL_BIN" >&2; exit 1; }
+          "$OPENSSL_BIN" version
           "$LLVM_BIN_DIR/llvm-objcopy" --version
+          "$LLVM_BIN_DIR/llvm-nm" --version
           "$(brew --prefix llvm)/bin/llvm-objcopy" --version
+          glslangValidator --version
           ipsw version
 
       - name: Restore feeds cache
@@ -218,15 +240,14 @@ jobs:
           path: |
             UniXNU/out/feeds
 
-      - name: Restore Stage 6 XNU & NativeMetal cache (M-chip arm64 shared)
+      - name: Restore Stage 6 XNU & NativeMetal cache (M-chip arm64 isolated)
         if: matrix.runner != 'macos-26-intel'
         uses: actions/cache/restore@v4
         with:
-          key: gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-${{ github.run_id }}
+          key: gts9wifi-macos27-stage6-16k-arm64-${{ inputs.unique_chip_id }}-${{ matrix.runner }}-${{ github.run_id }}
           restore-keys: |
-            gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-
+            gts9wifi-macos27-stage6-16k-arm64-${{ inputs.unique_chip_id }}-
             gts9wifi-macos27-stage6-16k-macos-latest-
-            gts9wifi-macos27-stage6-16k-macos-26-
           path: |
             NativeMetal/target
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
@@ -237,13 +258,14 @@ jobs:
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/data.dbr
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/inputs.json
 
-      - name: Restore Stage 6 XNU & NativeMetal cache (Intel host isolated)
+      - name: Restore Stage 6 XNU & NativeMetal cache (Intel x86_64 isolated)
         if: matrix.runner == 'macos-26-intel'
         uses: actions/cache/restore@v4
         with:
-          key: gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-${{ github.run_id }}
+          key: gts9wifi-macos27-stage6-16k-x86_64-${{ inputs.unique_chip_id }}-${{ github.run_id }}
           restore-keys: |
-            gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-
+            gts9wifi-macos27-stage6-16k-x86_64-${{ inputs.unique_chip_id }}-
+            gts9wifi-macos27-stage6-16k-macos-26-intel-
           path: |
             NativeMetal/target
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
@@ -271,14 +293,17 @@ jobs:
             git -C "$dst" fetch -q --depth 1 "https://github.com/UniXNU/${name}.git" "$sha"
             git -C "$dst" checkout -q --detach FETCH_HEAD
           }
-          fetch_board_driver Ath12kWifi        247804bdb864f8ac7c7f3f105ed00954ebaae171 &
-          fetch_board_driver QcaBluetooth      2e10ce0cb3282d24ba511dc3ac11b9d108ec2073 &
-          fetch_board_driver QcomDwc3          61dec8a73bf578217fca406339cb4948a5466fa8 &
-          fetch_board_driver QcomIris          d037ff989b174053979275f0cb444811fa397c86 &
-          fetch_board_driver ShengHidInput     57ad33add7ec79c129c0c657307e009c2f09ff3a &
-          fetch_board_driver ShengNovatekTouch 3a7a0be1334fbebaea5081400e2d5481de4a26b4 &
-          fetch_board_driver ShengPreflight    9cfc8d2c8d77f2008ba228fa6eff83d2c7ab7fd2 &
-          wait
+          pids=()
+          fetch_board_driver Ath12kWifi        247804bdb864f8ac7c7f3f105ed00954ebaae171 & pids+=($!)
+          fetch_board_driver QcaBluetooth      2e10ce0cb3282d24ba511dc3ac11b9d108ec2073 & pids+=($!)
+          fetch_board_driver QcomDwc3          61dec8a73bf578217fca406339cb4948a5466fa8 & pids+=($!)
+          fetch_board_driver QcomIris          d037ff989b174053979275f0cb444811fa397c86 & pids+=($!)
+          fetch_board_driver ShengHidInput     57ad33add7ec79c129c0c657307e009c2f09ff3a & pids+=($!)
+          fetch_board_driver ShengNovatekTouch 3a7a0be1334fbebaea5081400e2d5481de4a26b4 & pids+=($!)
+          fetch_board_driver ShengPreflight    9cfc8d2c8d77f2008ba228fa6eff83d2c7ab7fd2 & pids+=($!)
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
           python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
 
           ./unixnu defconfig gts9wifi_macos_defconfig -D ../device --os macos-27
@@ -359,18 +384,33 @@ jobs:
           fi
 
       - name: Save feeds cache
-        if: always()
+        if: success() || failure()
         uses: actions/cache/save@v4
         with:
           key: gts9wifi-macos27-feeds-v6-${{ matrix.runner }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
 
-      - name: Save Stage 6 build cache
-        if: always()
+      - name: Save Stage 6 build cache (M-chip arm64 isolated)
+        if: (success() || failure()) && matrix.runner != 'macos-26-intel'
         uses: actions/cache/save@v4
         with:
-          key: gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-${{ github.run_id }}
+          key: gts9wifi-macos27-stage6-16k-arm64-${{ inputs.unique_chip_id }}-${{ matrix.runner }}-${{ github.run_id }}
+          path: |
+            NativeMetal/target
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/mesa-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/native-metal-air-seed-macos27
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/data.dbr
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/inputs.json
+
+      - name: Save Stage 6 build cache (Intel x86_64 isolated)
+        if: (success() || failure()) && matrix.runner == 'macos-26-intel'
+        uses: actions/cache/save@v4
+        with:
+          key: gts9wifi-macos27-stage6-16k-x86_64-${{ inputs.unique_chip_id }}-${{ github.run_id }}
           path: |
             NativeMetal/target
             UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work

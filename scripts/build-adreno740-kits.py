@@ -67,9 +67,10 @@ embedded = [('_native_adreno_firmware_image', 'qcom/gmu_gen70200.bin'),
 assembly = ['.section __DATA_CONST,__const']
 samsung_zap = ROOT / '.cache/firmware/gts9wifi-gpu/a740_zap.mbn'
 for label, key in embedded:
-    if label == '_native_adreno_zap_image' and samsung_zap.is_file():
-        path = samsung_zap
-        blob = path.read_bytes()
+    if label == '_native_adreno_zap_image':
+        if not samsung_zap.is_file():
+            sys.exit(f'Required Samsung SM-X710 OEM a740_zap.mbn missing at {samsung_zap}; refusing fallback to non-Samsung zap firmware')
+        blob = samsung_zap.read_bytes()
         if len(blob) != 12088 or hashlib.sha256(blob).hexdigest() != '2e6bdbb5e052fbaafa6e7a9a7fdb027eac36cc4e607a06a23b2682838ee44d4d':
             sys.exit('Samsung SM-X710 a740_zap.mbn does not match its verified OEM SHA-256')
         print('Embedding Samsung SM-X710 OEM-signed Adreno 740 zap shader (' + str(len(blob)) + ' bytes)')
@@ -78,7 +79,8 @@ for label, key in embedded:
         blob = path.read_bytes() if path.is_file() else b''
         if len(blob) != pins[key]['bytes'] or hashlib.sha256(blob).hexdigest() != pins[key]['sha256']:
             sys.exit('firmware %s is missing or does not match its pin' % key)
-    assembly += ['.p2align 12', '.globl ' + label, label + ':', '.incbin ' + json.dumps(str(path)), label + '_end:',
+    byte_rows = ['  .byte ' + ','.join(f'0x{b:02x}' for b in blob[i:i+32]) for i in range(0, len(blob), 32)]
+    assembly += ['.p2align 12', '.globl ' + label, label + ':', *byte_rows, label + '_end:',
                  '.p2align 3', '.globl ' + label + '_size', label + '_size:', '.quad ' + label + '_end-' + label]
 (out / 'firmware.S').write_text('\n'.join(assembly) + '\n')
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', out / 'firmware.S',
