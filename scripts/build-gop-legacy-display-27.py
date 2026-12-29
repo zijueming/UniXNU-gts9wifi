@@ -342,7 +342,7 @@ undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' 
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+llvm = Path(os.environ['LLVM_BIN_DIR']) if os.environ.get('LLVM_BIN_DIR') else Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 

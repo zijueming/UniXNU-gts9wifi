@@ -94,26 +94,17 @@ jobs:
 
       - name: Install host build tools & Rust arm64e toolchain
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
-          if ! command -v unifdef >/dev/null && [ -d "$(brew --prefix unifdef)/bin" ]; then
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
-          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
-          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          ARCH="$(uname -m)"
+          BREW_PREFIX="$(brew --prefix)"
+          BREW_CELLAR="$(brew --cellar)"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          export PATH="$HOME/.cargo/bin:$PATH"
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
 
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
@@ -126,8 +117,98 @@ jobs:
             )
             [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
           fi
-          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src --component llvm-tools-preview
           rustup default "$RUST_CHANNEL"
+
+          if [ "$ARCH" = "arm64" ]; then
+            brew install dtc llvm cmake mtools ninja bison pkgconf blacktop/tap/ipsw unifdef zstd openssl@3
+            LLVM_BIN_DIR="$(brew --prefix llvm)/bin"
+            BISON_BIN_DIR="$(brew --prefix bison)/bin"
+          else
+            # On macos-26-intel, pour prebuilt Sequoia/Sonoma x86_64 bottles directly (0s source compile!)
+            pour_intel_bottle() {
+              local pkg="$1"
+              local bfile=""
+              brew fetch --retry --bottle-tag=sequoia "$pkg" >/dev/null 2>&1 || \
+              brew fetch --retry --bottle-tag=sonoma "$pkg" >/dev/null 2>&1 || true
+              bfile="$(brew --cache --bottle-tag=sequoia "$pkg" 2>/dev/null || true)"
+              [ -f "$bfile" ] || bfile="$(brew --cache --bottle-tag=sonoma "$pkg" 2>/dev/null || true)"
+              if [ -n "$bfile" ] && [ -f "$bfile" ]; then
+                echo "Pouring prebuilt x86_64 bottle for $pkg ($bfile)"
+                HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install --ignore-dependencies "$bfile"
+              else
+                echo "Fallback brew install for $pkg"
+                brew install "$pkg"
+              fi
+            }
+            command -v cmake >/dev/null 2>&1 || pour_intel_bottle cmake
+            command -v ninja >/dev/null 2>&1 || pour_intel_bottle ninja
+            if ! command -v zstd >/dev/null 2>&1; then
+              pour_intel_bottle lz4
+              pour_intel_bottle xz
+              pour_intel_bottle zstd
+            fi
+            if [ ! -x "$BREW_PREFIX/opt/openssl@3/bin/openssl" ]; then
+              pour_intel_bottle ca-certificates || true
+              pour_intel_bottle openssl@3
+            fi
+            if ! command -v dtc >/dev/null 2>&1; then
+              pour_intel_bottle libyaml
+              pour_intel_bottle dtc
+            fi
+            command -v mformat >/dev/null 2>&1 || pour_intel_bottle mtools
+            BISON_OK=0
+            for bc in "$BREW_PREFIX/opt/bison/bin/bison" "$(command -v bison || true)"; do
+              if [ -n "$bc" ] && [ -x "$bc" ]; then
+                bver=$("$bc" --version | head -n1 | grep -Eo '[0-9]+\.[0-9]+' | head -n1 || echo "0.0")
+                bmaj=${bver%%.*}; bmin=${bver#*.}
+                if [ "${bmaj:-0}" -gt 3 ] || { [ "${bmaj:-0}" -eq 3 ] && [ "${bmin:-0}" -ge 7 ]; }; then
+                  BISON_OK=1
+                  BISON_BIN_DIR="$(dirname "$bc")"
+                  break
+                fi
+              fi
+            done
+            if [ "$BISON_OK" != 1 ]; then
+              pour_intel_bottle bison
+              BISON_BIN_DIR="$BREW_PREFIX/opt/bison/bin"
+            fi
+
+            if ! command -v ipsw >/dev/null 2>&1; then
+              curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" -o /tmp/ipsw.tar.gz
+              mkdir -p "$HOME/.cargo/bin"
+              tar -xzf /tmp/ipsw.tar.gz -C "$HOME/.cargo/bin" ipsw
+              chmod +x "$HOME/.cargo/bin/ipsw"
+              rm -f /tmp/ipsw.tar.gz
+            fi
+
+            RUST_SYSROOT="$(rustc +"$RUST_CHANNEL" --print sysroot)"
+            RUST_LLVM_BIN="$(find "$RUST_SYSROOT/lib/rustlib" -name llvm-objcopy -exec dirname {} \; | head -n 1)"
+            [ -n "$RUST_LLVM_BIN" ] || { echo "rustup llvm-tools-preview bin dir not found" >&2; exit 1; }
+            FAKE_LLVM_KEG="$BREW_CELLAR/llvm/21.0.0/bin"
+            mkdir -p "$FAKE_LLVM_KEG" "$BREW_PREFIX/opt"
+            for tool in llvm-objcopy llvm-nm llvm-ar llvm-strip; do
+              [ -x "$RUST_LLVM_BIN/$tool" ] && ln -sfn "$RUST_LLVM_BIN/$tool" "$FAKE_LLVM_KEG/$tool"
+            done
+            ln -sfn "$(xcrun -f clang)" "$FAKE_LLVM_KEG/clang"
+            ln -sfn "$BREW_CELLAR/llvm/21.0.0" "$BREW_PREFIX/opt/llvm"
+            LLVM_BIN_DIR="$BREW_PREFIX/opt/llvm/bin"
+          fi
+
+          echo "$BISON_BIN_DIR" >> "$GITHUB_PATH"
+          echo "$LLVM_BIN_DIR" >> "$GITHUB_PATH"
+          echo "LLVM_BIN_DIR=$LLVM_BIN_DIR" >> "$GITHUB_ENV"
+          if ! command -v unifdef >/dev/null 2>&1; then
+            XCODE_UNIFDEF="$(xcrun -f unifdef 2>/dev/null || true)"
+            if [ -n "$XCODE_UNIFDEF" ] && [ -x "$XCODE_UNIFDEF" ]; then
+              ln -sfn "$XCODE_UNIFDEF" "$HOME/.cargo/bin/unifdef"
+            elif [ -d "$(brew --prefix unifdef 2>/dev/null)/bin" ]; then
+              echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            fi
+          fi
+          "$LLVM_BIN_DIR/llvm-objcopy" --version
+          "$(brew --prefix llvm)/bin/llvm-objcopy" --version
+          ipsw version
 
       - name: Restore feeds cache
         uses: actions/cache/restore@v4
