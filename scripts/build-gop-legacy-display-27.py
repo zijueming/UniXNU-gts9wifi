@@ -1010,6 +1010,12 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
         print('Camera: SM8550 Titan 780 CAMSS + pure-kernel Virtual UVC 1.1 (default on; cam=0 disables)')
     else:
         print('Camera: SM8550 Titan 780 CAMSS dual-camera driver (gated by cam=1)')
+else:
+    cam_stub = OUT / 'CameraProbeStub.cpp'
+    cam_stub.write_text('extern "C" void sheng_camera_probe(void) {}\n')
+    compile_cpp(cam_stub, OUT / 'CameraProbeStub.o')
+    input_objects.append(OUT / 'CameraProbeStub.o')
+    print('Camera: QcomCamera omitted; linked strong no-op sheng_camera_probe stub')
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} match the original diversities')
 # macOS: the board's Ethernet controller en0 (ShengEthernet.cpp), an IOEthernetController of the original IONetworkingFamily compiled with
 # the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from there). Its vtable must be the
