@@ -38,8 +38,8 @@
 &cpu6 { unixnu,cluster-type = "P"; };
 &cpu7 { unixnu,cluster-type = "P"; };
 
-&ufs { status = "disabled"; };
-&ufsphy { status = "disabled"; };
-&gpu { status = "disabled"; };
-&gmu { status = "disabled"; };
-&gpu_smmu { status = "disabled"; };
+&ufs { status = "okay"; };
+&ufsphy { status = "okay"; };
+&gpu { status = "okay"; };
+&gmu { status = "okay"; };
+&gpu_smmu { status = "okay"; };

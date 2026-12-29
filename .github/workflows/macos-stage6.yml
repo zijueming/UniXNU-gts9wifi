@@ -1,0 +1,277 @@
+name: SM-X710 macOS Stage 6 Graphical Desktop Kernel & Payload
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: "UniXNU core commit"
+        type: string
+        default: "8d507acef18c003e276199af3a72edecf27fa881"
+      nativemetal_ref:
+        description: "NativeMetal commit"
+        type: string
+        default: "46e522aa14d1ee44737b507b442fb0204e431352"
+      unique_chip_id:
+        description: "8-hex-digit platform seed"
+        type: string
+        default: "2004371F"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gts9wifi-macos-stage6-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+      UNIXNU_IPSW_JOBS: 16
+      UNIXNU_ALLOW_MISSING_FIRMWARE: 1
+      UNIXNU_LAB_USER: "unixnu"
+      UNIXNU_LAB_PASSWORD: "password"
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify Apple Silicon M-chip (arm64) host
+        run: |
+          ARCH="$(uname -m)"
+          echo "Runner architecture: $ARCH"
+          [ "$ARCH" = "arm64" ] || { echo "Non-Apple-Silicon host ($ARCH) is disallowed" >&2; exit 1; }
+
+      - name: Check out SM-X710 device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: Check out pinned UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out pinned NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ inputs.nativemetal_ref }}
+          path: NativeMetal
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode 26
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-version
+
+      - name: Install host build tools & Rust arm64e toolchain
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          if ! command -v unifdef >/dev/null && [ -d "$(brew --prefix unifdef)/bin" ]; then
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: Restore feeds cache
+        uses: actions/cache/restore@v4
+        with:
+          key: gts9wifi-macos27-feeds-v6-${{ matrix.runner }}-${{ github.run_id }}
+          restore-keys: |
+            gts9wifi-macos27-feeds-v6-
+            gts9wifi-macos27-stage5-16k-macos-26-
+          path: |
+            UniXNU/out/feeds
+
+      - name: Restore Stage 6 XNU & NativeMetal cache
+        uses: actions/cache/restore@v4
+        with:
+          key: gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-${{ github.run_id }}
+          restore-keys: |
+            gts9wifi-macos27-stage6-16k-
+          path: |
+            NativeMetal/target
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/mesa-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-compiler-host
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/native-metal-air-seed-macos27
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/data.dbr
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/inputs.json
+
+      - name: Configure, fetch sources, link board drivers & decrypt SM-X710 zap firmware
+        working-directory: UniXNU
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          [ -n "$ARTIFACT_KEY" ] || { echo "ARTIFACT_KEY secret missing" >&2; exit 1; }
+          ./unixnu defconfig gts9wifi_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          ./unixnu tree --os macos-27
+          TREE="$(pwd)/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree"
+          for d in Ath12kWifi QcaBluetooth QcomDwc3 QcomIris ShengHidInput ShengNovatekTouch ShengPreflight; do
+            if [ ! -e "../device/drivers/$d" ] && [ -e "$TREE/drivers/$d" ]; then
+              REAL_TARGET="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$TREE/drivers/$d")"
+              ln -sfn "$REAL_TARGET" "../device/drivers/$d"
+            fi
+          done
+          if [ ! -d "$TREE/drivers/Ath12kWifi/deps/linux" ]; then
+            python3 "$TREE/drivers/Ath12kWifi/tools/fetch-sources.py"
+          fi
+          mkdir -p "$TREE/.cache/firmware/gts9wifi-gpu"
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
+          "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:ARTIFACT_KEY \
+            -in ../device/firmware/gts9wifi/a740_zap.mbn.enc \
+            -out "$TREE/.cache/firmware/gts9wifi-gpu/a740_zap.mbn"
+          GOT_SHA="$(shasum -a 256 "$TREE/.cache/firmware/gts9wifi-gpu/a740_zap.mbn" | awk '{print $1}')"
+          [ "$GOT_SHA" = "2e6bdbb5e052fbaafa6e7a9a7fdb027eac36cc4e607a06a23b2682838ee44d4d" ] || { echo "Zap SHA mismatch: $GOT_SHA" >&2; exit 1; }
+          ./unixnu status --os macos-27
+
+      - name: Build Stage 6 macos-27.3 Desktop Kernel, NativeMetal & Payload
+        id: build-desktop
+        working-directory: UniXNU
+        env:
+          CHIP_SEED: ${{ inputs.unique_chip_id }}
+        run: |
+          WORK="out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos"
+          INIT_FLAG=()
+          if [ ! -f "$WORK/runtime/data.dbr" ]; then
+            INIT_FLAG=(--init-data)
+          fi
+          ./unixnu build kernel payload --os macos-27 --gpu-backend native --unique-chip-id "$CHIP_SEED" "${INIT_FLAG[@]}"
+
+      - name: Encrypt and stage Stage 6 outputs
+        if: steps.build-desktop.outcome == 'success'
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          WORK="UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos"
+          mkdir -p stage_plain stage_upload
+          cp "$WORK/payload/payload.img" "$WORK/payload/payload.json" stage_plain/
+          cp "$WORK/kernel/kernel.macho" "$WORK/kernel/kernel.json" stage_plain/
+          cp "$WORK/runtime/data.dbr" "$WORK/runtime/inputs.json" stage_plain/
+          [ -f "$WORK/runtime/generated.json" ] && cp "$WORK/runtime/generated.json" stage_plain/
+          cp "$WORK/payload/payload.json" "$WORK/kernel/kernel.json" "$WORK/runtime/inputs.json" stage_upload/
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
+          tar -C stage_plain -cf - . | zstd -T0 -6 | \
+            "$OPENSSL_BIN" enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:ARTIFACT_KEY \
+            -out stage_upload/gts9wifi-stage6.tar.zst.enc
+          ls -lh stage_plain/ stage_upload/
+          rm -rf stage_plain
+
+      - name: Upload encrypted Stage 6 desktop payload
+        if: steps.build-desktop.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-stage6-encrypted-${{ matrix.runner }}
+          path: stage_upload/
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload diagnostic text logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-stage6-logs-${{ matrix.runner }}
+          path: |
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/logs/*.log
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/sheng-source-storage/*.log
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/native-legacy-display/*.log
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Dump Mach-O fixup imports on failure
+        if: failure()
+        run: |
+          KBIN="UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+          if [ -f "$KBIN" ]; then
+            xcrun dyld_info -fixups "$KBIN" | head -n 60 || true
+            xcrun nm -gu "$KBIN" || true
+          fi
+
+      - name: Save feeds cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          key: gts9wifi-macos27-feeds-v6-${{ matrix.runner }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+
+      - name: Save Stage 6 build cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          key: gts9wifi-macos27-stage6-16k-${{ matrix.runner }}-${{ github.run_id }}
+          path: |
+            NativeMetal/target
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/mesa-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/mesa-compiler-host
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/native-metal-air-seed-macos27
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/data.dbr
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/runtime/inputs.json
+
+      - name: Clean IPSW cache
+        if: always()
+        run: rm -rf UniXNU/out/ipsw stage_plain
