@@ -14,6 +14,20 @@ STUB_SOURCE = r"""
 #include <stdbool.h>
 #include <sys/types.h>
 #include <mach/boolean.h>
+#include <mach/vm_param.h>
+
+/*
+ * Bound by XnuPrelink reviewed sites (fixtures/fileset-26C5035r-symbols.json)
+ * for AMFI CoreEntitlements _CEElementIterate's PAGE_SHIFT_CONST stack check.
+ */
+__attribute__((used, weak)) uint32_t unixnu_kernel_stack_shift =
+#ifdef KERNEL_STACK_SIZE
+    (uint32_t)__builtin_ctzl((unsigned long)KERNEL_STACK_SIZE);
+#elif defined(__ARM_16K_PG__) && __ARM_16K_PG__
+    14u;
+#else
+    15u;
+#endif
 
 __attribute__((weak)) void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = 0;
 __attribute__((weak)) boolean_t (*arm64_platform_idle_enter_hook)(
@@ -75,6 +89,18 @@ def main():
     check_object(obj.read_bytes(), "gts9wifi_stubs")
     archive.unlink(missing_ok=True)
     subprocess.run(["xcrun", "ar", "rcs", str(archive), str(obj)], check=True)
+
+    # Force cached XNU object tree to re-run final ld + source-crypto POST seal
+    # when libGts9wifiStubs.a updates, without recompiling any cached .o files.
+    obj_dir = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
+    for rel in (
+        "mach.development.bcm2837",
+        "mach.development.bcm2837.unstripped",
+        "mach.development.bcm2837.unstripped.noctf",
+        "iokit/DEVELOPMENT/KernelConfigTables.cpo",
+    ):
+        (obj_dir / rel).unlink(missing_ok=True)
+
     print(f"Gts9wifiStubs: {TRIPLE} weak defaults archive built -> {archive}")
 
 
