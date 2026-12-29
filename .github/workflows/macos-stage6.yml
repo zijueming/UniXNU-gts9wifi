@@ -187,14 +187,8 @@ jobs:
 
             if ! "$(brew --prefix llvm 2>/dev/null)/bin/llvm-objcopy" --version >/dev/null 2>&1; then
               REAL_BREW="$(command -v brew)"
-              cat > "$HOME/.cargo/bin/brew" <<EOF
-          #!/usr/bin/env bash
-          if [ "\${1:-}" = "--prefix" ] && [ "\${2:-}" = "llvm" ]; then
-            echo "$BREW_PREFIX/opt/llvm"
-            exit 0
-          fi
-          exec "$REAL_BREW" "\$@"
-          EOF
+              printf '#!/usr/bin/env bash\nif [ "${1:-}" = "--prefix" ] && [ "${2:-}" = "llvm" ]; then\n  echo "%s/opt/llvm"\n  exit 0\nfi\nexec "%s" "$@"\n' \
+                "$BREW_PREFIX" "$REAL_BREW" > "$HOME/.cargo/bin/brew"
               chmod +x "$HOME/.cargo/bin/brew"
             fi
           fi
