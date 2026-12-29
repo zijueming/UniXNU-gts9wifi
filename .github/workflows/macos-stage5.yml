@@ -1,0 +1,162 @@
+name: SM-X710 macOS Stage 5 Kernel & Payload
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: "UniXNU core ref"
+        type: string
+        default: "main"
+      unique_chip_id:
+        description: "8-hex-digit platform seed"
+        type: string
+        default: "2004371F"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gts9wifi-macos-stage5-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+      UNIXNU_IPSW_JOBS: 16
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out SM-X710 device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode 26
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install host build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef zstd openssl@3
+          BISON_PREFIX=$(brew --prefix bison)
+          echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
+          if ! command -v unifdef >/dev/null && [ -d "$(brew --prefix unifdef)/bin" ]; then
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Restore XNU & feeds cache
+        id: xnu-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: gts9wifi-macos27-stage5-16k-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: gts9wifi-macos27-stage5-16k-${{ runner.os }}-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
+
+      - name: Configure and fetch sources
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig gts9wifi_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          ./unixnu status --os macos-27
+
+      - name: Build XNU macos-27.3 kernel & prelink
+        id: build-kernel
+        working-directory: UniXNU
+        run: |
+          ./unixnu build kernel --os macos-27
+
+      - name: Build SM-X710 FAT boot payload
+        id: build-payload
+        working-directory: UniXNU
+        env:
+          CHIP_SEED: ${{ inputs.unique_chip_id }}
+        run: |
+          ./unixnu build payload --os macos-27 --unique-chip-id "$CHIP_SEED"
+
+      - name: Encrypt and stage Stage 5 outputs
+        if: steps.build-payload.outcome == 'success'
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          [ -n "$ARTIFACT_KEY" ] || { echo "ARTIFACT_KEY secret missing" >&2; exit 1; }
+          WORK="UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos"
+          mkdir -p stage_plain stage_upload
+          cp "$WORK/payload/payload.img" "$WORK/payload/payload.json" stage_plain/
+          cp "$WORK/kernel/kernel.macho" "$WORK/kernel/kernel.json" stage_plain/
+          [ -f "$WORK/device-tree/hardware.dtb" ] && cp "$WORK/device-tree/hardware.dtb" stage_plain/
+          cp "$WORK/payload/payload.json" "$WORK/kernel/kernel.json" stage_upload/
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
+          tar -C stage_plain -cf - . | zstd -T0 -6 | \
+            "$OPENSSL_BIN" enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:ARTIFACT_KEY \
+            -out stage_upload/gts9wifi-stage5.tar.zst.enc
+          ls -lh stage_upload/
+          rm -rf stage_plain
+
+      - name: Upload encrypted Stage 5 payload
+        if: steps.build-payload.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-stage5-encrypted
+          path: stage_upload/
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload diagnostic text logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-stage5-logs
+          path: UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/logs/*.log
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Save XNU & feeds cache
+        if: always() && steps.build-kernel.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          key: gts9wifi-macos27-stage5-16k-${{ runner.os }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/xnu-work
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/.cache/fakeroot
+            UniXNU/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree/build/xnu
+
+      - name: Clean IPSW cache
+        if: always()
+        run: rm -rf UniXNU/out/ipsw stage_plain

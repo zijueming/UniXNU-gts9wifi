@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+/include/ "sm8550.dtsi"
+
+/ {
+    model = "Samsung Galaxy Tab S9 Wi-Fi (SM-X710)";
+    compatible = "samsung,gts9wifi", "qcom,sm8550";
+    chassis-type = "tablet";
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0 0x80000000 0 0x80000000>;
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        chipinfo@81cf4000 { reg = <0 0x81cf4000 0 0x1000>; no-map; };
+        kaslr@b01ff000 { reg = <0 0xb01ff000 0 0x1000>; no-map; };
+        uh-heap@b0200000 { reg = <0 0xb0200000 0 0x40000>; no-map; };
+        uh-guest@b1000000 { reg = <0 0xb1000000 0 0x3000000>; no-map; };
+        splash_region: framebuffer@b8000000 {
+            label = "cont_splash_region";
+            reg = <0 0xb8000000 0 0x2b00000>;
+            no-map;
+        };
+        llcc-lpi@ff800000 { reg = <0 0xff800000 0 0x600000>; no-map; };
+    };
+};
+
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "P"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };
+
+&ufs { status = "disabled"; };
+&ufsphy { status = "disabled"; };
+&gpu { status = "disabled"; };
+&gmu { status = "disabled"; };
+&gpu_smmu { status = "disabled"; };
