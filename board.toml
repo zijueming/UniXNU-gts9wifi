@@ -29,6 +29,7 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "device:scripts/build-gts9wifi-stubs.py",
 ]
 
 [device_tree]

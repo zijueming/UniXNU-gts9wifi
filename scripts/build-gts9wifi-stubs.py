@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Build weak default board hooks for Stage 5 SM-X710 (gts9wifi) arm64e kernel link."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path.cwd().resolve()
+sys.path.insert(0, str(ROOT / "scripts"))
+from kernel_target import TRIPLE, check_object  # noqa: E402
+
+STUB_SOURCE = r"""
+#include <stdint.h>
+#include <stdbool.h>
+#include <sys/types.h>
+#include <mach/boolean.h>
+
+__attribute__((weak)) void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = 0;
+__attribute__((weak)) boolean_t (*arm64_platform_idle_enter_hook)(
+    void *cpu_id,
+    boolean_t no_local_timer,
+    boolean_t (*migrate_local_timers)(void)) = 0;
+__attribute__((weak)) void (*arm64_platform_idle_resume_hook)(void *cpu_id) = 0;
+
+__attribute__((weak)) volatile uint32_t native_legacy_panel_off = 0;
+__attribute__((weak)) volatile uint32_t native_external_display_active = 0;
+__attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;
+__attribute__((weak)) volatile int native_gpu_addon_stage = 0;
+__attribute__((weak)) volatile int native_owner_root_accepted = 0;
+__attribute__((weak)) volatile dev_t native_owner_root_mount_device = 0;
+
+__attribute__((weak)) bool sheng_sched_has_active_gpu_render(void) {
+    return false;
+}
+
+__attribute__((weak)) void native_exit_trace(int pid, const char *name, int status) {
+    (void)pid;
+    (void)name;
+    (void)status;
+}
+"""
+
+
+def main():
+    recipe = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exit.o.json"
+    record = json.loads(recipe.read_text().strip().rstrip(","))
+    out = ROOT / "build/gts9wifi-stubs"
+    out.mkdir(parents=True, exist_ok=True)
+    src = out / "gts9wifi_stubs.c"
+    obj = out / "gts9wifi_stubs.o"
+    archive = out / "libGts9wifiStubs.a"
+    src.write_text(STUB_SOURCE.lstrip())
+
+    arguments = record["arguments"]
+    command = []
+    idx = 0
+    while idx < len(arguments):
+        val = arguments[idx]
+        if val == record["file"]:
+            command.append(str(src))
+        elif val == "-o":
+            command.extend(["-o", str(obj)])
+            idx += 1
+        elif val == "-Xclang" and idx + 1 < len(arguments) and arguments[idx + 1].startswith("-W"):
+            idx += 1
+        elif not val.startswith("-W"):
+            command.append(val)
+        idx += 1
+
+    res = subprocess.run(command, cwd=record["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (out / "compile.log").write_text(res.stdout)
+    if res.returncode != 0:
+        raise SystemExit(res.stdout[-3500:])
+
+    check_object(obj.read_bytes(), "gts9wifi_stubs")
+    archive.unlink(missing_ok=True)
+    subprocess.run(["xcrun", "ar", "rcs", str(archive), str(obj)], check=True)
+    print(f"Gts9wifiStubs: {TRIPLE} weak defaults archive built -> {archive}")
+
+
+if __name__ == "__main__":
+    main()
