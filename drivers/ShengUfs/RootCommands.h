@@ -287,11 +287,12 @@ static IOReturn hostNop (void)
 {
   const UfsSlot slot = ufsSlot (0);
   if (!hostClearUcd (slot)) return kIOReturnNotReady;
-  slot.ucd[3] = 1;
+  const uint8_t tag = static_cast<uint8_t> (slot.entry);
+  slot.ucd[3] = tag;
   uint32_t ocs = 15;
   IOReturn result = hostSubmit (slot, 0, 0, 200000, &ocs);
   if (result != kIOReturnSuccess) return result;
-  result = hostResponseHeader (slot, 0x20, 0, 1);
+  result = hostResponseHeader (slot, 0x20, 0, tag);
   if (result != kIOReturnSuccess) return result;
   const uint8_t *rsp = slot.ucd + kRspOffset;
   if (rsp[10] || rsp[11]) return hostProtocolError (4);
@@ -382,7 +383,8 @@ static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value)
   if (!hostClearUcd (slot)) return kIOReturnNotReady;
   uint8_t *ucd = slot.ucd;
   ucd[0] = 0x16;                      // QUERY REQUEST
-  ucd[3] = 1;
+  const uint8_t tag = static_cast<uint8_t> (slot.entry);
+  ucd[3] = tag;
   ucd[5] = 0x01;                      // standard read request (header dword 1, byte 1)
   ucd[12] = opcode;
   ucd[13] = idn;
@@ -391,7 +393,7 @@ static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value)
   if (status != kIOReturnSuccess) {
     return status;
   }
-  status = hostResponseHeader (slot, 0x36, 0, 1);
+  status = hostResponseHeader (slot, 0x36, 0, tag);
   if (status != kIOReturnSuccess) return status;
   const uint8_t *rsp = ucd + kRspOffset;
   if (rsp[10] || rsp[11]) return hostProtocolError (4);
@@ -1037,7 +1039,8 @@ static IOReturn hostQueryReadSafe (uint8_t opcode, uint8_t idn, uint32_t *value)
   if (!hostClearUcd (slot, false)) return kIOReturnNotReady;
   uint8_t *ucd = slot.ucd;
   ucd[0] = 0x16;
-  ucd[3] = 1;
+  const uint8_t tag = static_cast<uint8_t> (slot.entry);
+  ucd[3] = tag;
   ucd[5] = 0x01;
   ucd[12] = opcode;
   ucd[13] = idn;
@@ -1047,7 +1050,7 @@ static IOReturn hostQueryReadSafe (uint8_t opcode, uint8_t idn, uint32_t *value)
   if (status == kIOReturnSuccess) status = hostAwait (slot, 0, deadline, &ocs, nullptr, 0, false);
   if (status != kIOReturnSuccess) return status;
   const uint8_t *rsp = ucd + kRspOffset;
-  if (uint32_t reason = rpmbHeaderFault (rsp, 0x36, 0, 1)) return rpmbReject (reason);
+  if (uint32_t reason = rpmbHeaderFault (rsp, 0x36, 0, tag)) return rpmbReject (reason);
   if (rsp[10] || rsp[11]) return rpmbReject (4);
   if (rsp[12] != opcode || rsp[13] != idn || rsp[14] || rsp[15]) return rpmbReject (5);
   if (rsp[6] != 0) return kIOReturnError;
@@ -1078,7 +1081,8 @@ static IOReturn hostQuerySetWbFlagSafe (uint8_t idn)
   if (!hostClearUcd (slot, false)) return kIOReturnNotReady;
   uint8_t *ucd = slot.ucd;
   ucd[0] = 0x16;                      // QUERY REQUEST
-  ucd[3] = 1;
+  const uint8_t tag = static_cast<uint8_t> (slot.entry);
+  ucd[3] = tag;
   ucd[5] = 0x81;                      // standard write request
   ucd[12] = 0x06;                     // SET FLAG
   ucd[13] = idn;
@@ -1088,7 +1092,7 @@ static IOReturn hostQuerySetWbFlagSafe (uint8_t idn)
   if (status == kIOReturnSuccess) status = hostAwait (slot, 0, deadline, &ocs, nullptr, 0, false);
   if (status != kIOReturnSuccess) return status;
   const uint8_t *rsp = ucd + kRspOffset;
-  if (uint32_t reason = rpmbHeaderFault (rsp, 0x36, 0, 1)) return rpmbReject (reason);
+  if (uint32_t reason = rpmbHeaderFault (rsp, 0x36, 0, tag)) return rpmbReject (reason);
   if (rsp[10] || rsp[11]) return rpmbReject (4);
   if (rsp[12] != 0x06 || rsp[13] != idn || rsp[14] || rsp[15]) return rpmbReject (5);
   return rsp[6] ? kIOReturnError : kIOReturnSuccess;

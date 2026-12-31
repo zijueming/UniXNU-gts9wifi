@@ -588,8 +588,14 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      KEYBOARD_DIR / 'KeyboardCover.o', keyboard_late])
 hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
-    [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
+# The common HID builder requires a nonempty Novatek file even on other boards.
+# Keep its ABI but never link its firmware object into an SM-X710 kernel.
+disabled_touch = OUT / 'Gts9wifiNoNovatek.c'
+disabled_touch.write_text('#include <stdint.h>\nconst uint32_t native_touch_firmware_size = 0;\n'
+                          'const uint8_t native_touch_firmware[1] = {0};\n')
+compile_c(disabled_touch, OUT / 'Gts9wifiNoNovatek.o')
+input_objects = [hid_late, OUT / 'Gts9wifiNoNovatek.o', keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
+    [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore')]
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 # macOS native ALS IOHIDEventService (ShengAlsHidService.cpp): compiled with the same pinned public IOHIDFamily
 # headers as NativeHidInput/KeyboardCover and PAC-verified against scripts/hid-event-service-<BUILD>.json.

@@ -38,8 +38,22 @@
 &cpu6 { unixnu,cluster-type = "P"; };
 &cpu7 { unixnu,cluster-type = "P"; };
 
-&ufs { status = "okay"; };
-&ufsphy { status = "okay"; };
+// Samsung X710ZCU5CYH4 vendor_boot, confirmed on board-id 04.
+// The UniXNU GIC binding has a fourth (affinity) cell.
+&ufs {
+    interrupts = <0 265 4 0>;
+    lanes-per-direction = <2>;
+    dma-coherent;
+    phys = <&ufsphy>;
+    phy-names = "ufsphy";
+    status = "okay";
+};
+&ufsphy {
+    reg = <0 0x1d80000 0 0x1934>;
+    #phy-cells = <0>;
+    lanes-per-direction = <2>;
+    status = "okay";
+};
 &gpu { status = "okay"; };
 &gmu { status = "okay"; };
 &gpu_smmu { status = "okay"; };

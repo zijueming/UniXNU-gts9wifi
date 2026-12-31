@@ -647,7 +647,7 @@ void NativeUfs::adoptAndRead (unsigned level)
       ucd[12] = opcode;
       ucd[13] = idn;
     }
-    ucd[3] = 1;                     // task tag
+    ucd[3] = 0;                     // request-list entry 0
     uint64_t ucdPhys = phys + ucdOffset;
     *reinterpret_cast<uint32_t *> (utrd + 0) = 0x10000000U;
     *reinterpret_cast<uint32_t *> (utrd + 8) = 0x0fU;
@@ -1566,10 +1566,12 @@ static void hostListUncached (unsigned regionSlots, unsigned entries, bool wide)
   hostSlotsUpgrade (regionSlots, entries, wide, true);
 }
 
+static unsigned storeMode (void);
+
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
 // the request list, wake the device from UFS-PowerDown and wait for LUN 0 to be ready.
 // `why` receives a short reason on failure.
-static bool hostBringUp (const char **why)
+static bool hostBringUp (const char **why, bool inspectOnly = false)
 {
   if (gHost.poisoned) {
     *why = "transport quarantined";
@@ -1585,6 +1587,10 @@ static bool hostBringUp (const char **why)
     return false;
   }
   if (gRootDiagnosticEnabled) {
+    // Passive snapshot before stopping the firmware queue or clearing IS.
+    gRootDiagnostic.lastUic = read32 (gHost.hc, 0x90);
+    gRootDiagnostic.lastUicResult = read32 (gHost.hc, 0x98);
+    gRootDiagnostic.initialHcs = read32 (gHost.hc, 0x30);
     gRootDiagnostic.cap = read32 (gHost.hc, 0x00);
     gRootDiagnostic.version = read32 (gHost.hc, 0x08);
     gRootDiagnostic.hcs = read32 (gHost.hc, 0x30);
@@ -1637,10 +1643,12 @@ static bool hostBringUp (const char **why)
   // (TouchProbe, AudioProbe, BluetoothProbe); UFS and Wi-Fi take dedicated Stage-1 banks from banks - 2 downward.
   smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes, 1);
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
-  // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
+  // The donor WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
   // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
+  // No WCN7850 endpoint on gts9wifi. Do not route the donor PCIe stream.
+  constexpr bool hasWcn7850 = false;
   uint32_t wifi = 0;
-  if (PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi >= 2) {
+  if (hasWcn7850 && PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi >= 2) {
     static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
     uint32_t extraReport[3] = { 0, 0, 0 };
     smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20, 1);
@@ -1871,7 +1879,7 @@ static bool hostBringUp (const char **why)
       }
       hostEnableInterrupt ();
       hostConfigureAutoHibern8 ();
-      hostConfigureWriteBooster ();
+      if (!inspectOnly && storeMode () == 2) hostConfigureWriteBooster ();
       return true;
     }
     if (gHost.poisoned) break;
@@ -1884,12 +1892,8 @@ static bool hostBringUp (const char **why)
 }
 
 namespace {
-static uint32_t be32w (const uint8_t *at)
-{
-  return (uint32_t (at[0]) << 24) | (uint32_t (at[1]) << 16) | (uint32_t (at[2]) << 8) | at[3];
-}
-
 #include "RootLayout.h"
+#include "ApfsWindow.h"
 #include "RootWindowRead.h"
 #include "VerifiedTableCache.h"
 #include "RootPublication.h"
@@ -1898,9 +1902,9 @@ static uint32_t be32w (const uint8_t *at)
 
 // ---- Persistent Data store window (data-persist) ----------------------------------------------------------
 // The only part of this driver that ever writes. The consumer (NativeRamBlock's overlay) asks for a window of the given
-// size at the END of the userdata partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
+// size at the END of the unixnu partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
 // lets the consumer inspect its header. Mode 2 additionally opens the write window. A window is refused unless it lies inside
-// the partition, clear of the flashed root image plus a 4 MiB guard, and is at most a quarter of the partition.
+// the partition, clear of the flashed root image plus a 4 MiB guard, and below the configured log reserve.
 namespace {
 struct StoreGeometry {
   bool valid;
@@ -1909,13 +1913,13 @@ struct StoreGeometry {
 };
 StoreGeometry gStoreGeometry;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
-// The diagnostic log (log=1): always the last 32 MiB of userdata, so the Data store's place does not depend on logging.
+// The diagnostic log (log=1): always the last 32 MiB of unixnu, so the Data store's place does not depend on logging.
 constexpr uint64_t kLogReserveBlocks = 8192;
 // The log's export region: the 256 MiB just below the log window (the render server's pipeline caches, kits/sheng BootLog.c). It is
 // part of the log's write window, so the store ends below both.
 constexpr uint64_t kExportBlocks = 65536;
 uint64_t gLogRegionFirst, gLogRegionBlocks;
-// The reserve at the end of userdata that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
+// The reserve at the end of unixnu that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
 // is unused. log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
 // depends on it, so an image keeps one value for its whole life (a different value moves the store: the old one is read as blank).
 constexpr uint32_t kDefaultReserveMiB = 1024;
@@ -2313,7 +2317,7 @@ extern "C" int native_ufs_extra_fault (uint32_t *out)
 }
 
 // ---- Diagnostic log window (log=1) --------------------------------------------------------------------------
-// The board's log writer (kits/sheng BootLog.c) gets the last kLogReserveBlocks of userdata and the kExportBlocks below them, refused
+// The board's log writer (kits/sheng BootLog.c) gets the last kLogReserveBlocks of unixnu and the kExportBlocks below them, refused
 // unless the partition holds them clear of the flashed root image plus a 4 MiB guard. Off without the boot argument.
 static unsigned logMode (void)
 {
@@ -2519,7 +2523,7 @@ public:
   char *getVendorString () override { return const_cast<char *> ("Native"); }
   char *getProductString () override { return label; }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 userdata window, read-only"); }
+  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 unixnu window, read-only"); }
   IOReturn reportBlockSize (UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bytes / 512 - 1; return kIOReturnSuccess; }
@@ -3405,7 +3409,7 @@ bool NativeUfs::start (IOService *provider)
   }
   unsigned diagnostic = 0;
   PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
-  gRootDiagnosticEnabled = diagnostic == 1;
+  gRootDiagnosticEnabled = diagnostic == 1 || probe == 10 || probe == 11;
   if (probe == 2) {
     inspect ();
   }
@@ -3422,54 +3426,65 @@ bool NativeUfs::start (IOService *provider)
     adoptAndRead (probe);
   }
   if (probe == 10) {
-    // Read-only check before anything is flashed: LUN 0 GPT -> "userdata" -> its first block.
+    // Read-only check before anything is flashed: LUN 0 GPT -> "unixnu" -> its first block.
     const char *why = "";
-    if (!hostBringUp (&why)) {
-      panic ("NATIVE_UFS root check: bring-up failed: %s", why);
+    if (!hostBringUp (&why, true)) {
+      rootDiagnosticFailure (why);
+      return false;
     }
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
     if (!layout || !findRootLayout (layout, &why)) {
       panic ("NATIVE_UFS root check: %s", why);
     }
     panic ("NATIVE_UFS root check\n"
-           "userdata first=%llx last=%llx\n"
+           "unixnu first=%llx last=%llx\n"
            "block0 magic %08x %08x ext4magic=%04x ext4blocks=%u\n"
            "manifest status=%u windows=%u",
            layout->userdataFirst, layout->userdataLast, layout->magic0, layout->magic1,
            layout->ext4Magic, layout->ext4Blocks, layout->manifestStatus, layout->windows);
   }
   if (probe == 11) {
-    // After the root image is flashed: manifest, then each window's own GPT (sector 1 of the
-    // attached dmg disk image carries "EFI PART"). Read-only.
+    // Read-only transport and container check. Never publish or open a store.
     const char *why = "";
-    if (!hostBringUp (&why)) {
-      panic ("NATIVE_UFS root windows: bring-up failed: %s", why);
+    if (!hostBringUp (&why, true)) {
+      rootDiagnosticFailure (why);
+      return false;
     }
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why)) {
-      panic ("NATIVE_UFS root windows: %s", why);
+    if (!layout || !findRootLayout (layout, &why) || layout->manifestStatus) {
+      rootDiagnosticFailure (!layout ? "root layout allocation failed" :
+                             (layout->manifestStatus ? "root manifest rejected" : why));
+      return false;
     }
-    uint32_t sig[4][2] = {};
-    uint32_t seen[4] = {};
-    for (uint32_t index = 0; index < layout->windows && index < 4; index++) {
-      uint64_t absolute = layout->userdataFirst * 4096ULL + layout->window[index].offset;
-      if (hostRead4k (0, absolute / 4096, 1, gScratch) == kIOReturnSuccess) {
-        seen[index] = 1;
-        sig[index][0] = le32 (gScratch + 512);
-        sig[index][1] = le32 (gScratch + 516);
+    const char *names[4] = {};
+    for (unsigned i = 0; i < layout->windows; ++i) names[i] = layout->window[i].name;
+    UfsRootPlan plan;
+    if (!ufsBuildRootPlan (names, layout->windows, plan)) {
+      rootDiagnosticFailure ("root windows require distinct OS and SystemOS");
+      return false;
+    }
+    gRootDiagnostic.stage = "APFS window header";
+    for (unsigned i = 0; i < layout->windows; ++i) {
+      const RootWindow &w = layout->window[i];
+      gRootDiagnostic.publicationWindow = i;
+      gRootDiagnostic.windowBytes = w.size;
+      const uint64_t lba = layout->userdataFirst + w.offset / 4096;
+      if (hostRead4k (0, lba, 1, gScratch) != kIOReturnSuccess) {
+        rootDiagnosticFailure ("window read failed");
+        return false;
+      }
+      if (const char *error = checkApfsWindow (gScratch, w.size)) {
+        rootDiagnosticFailure (error);
+        return false;
       }
     }
-    panic ("NATIVE_UFS root windows\n"
-           "userdata first=%llx last=%llx manifest status=%u windows=%u\n"
-           "w0 %s off=%llx size=%llx gpt=%08x %08x read=%u\n"
-           "w1 %s off=%llx size=%llx gpt=%08x %08x read=%u\n"
-           "w0 sha %08x %08x %08x %08x\n"
-           "w1 sha %08x %08x %08x %08x",
-           layout->userdataFirst, layout->userdataLast, layout->manifestStatus, layout->windows,
-           layout->window[0].name, layout->window[0].offset, layout->window[0].size, sig[0][0], sig[0][1], seen[0],
-           layout->window[1].name, layout->window[1].offset, layout->window[1].size, sig[1][0], sig[1][1], seen[1],
-           be32w (layout->window[0].sha256), be32w (layout->window[0].sha256 + 4), be32w (layout->window[0].sha256 + 8), be32w (layout->window[0].sha256 + 12),
-           be32w (layout->window[1].sha256), be32w (layout->window[1].sha256 + 4), be32w (layout->window[1].sha256 + 8), be32w (layout->window[1].sha256 + 12));
+    // Diagnostic modes deliberately stop here instead of mounting the root.
+    panic ("SM-X710 PROBE11 PASS (diagnostic stop)\n"
+           "unixnu first=%llx last=%llx manifest=OK APFS headers=%u\n"
+           "NXSB checksum and geometry OK: %s %s %s %s",
+           layout->userdataFirst, layout->userdataLast, layout->windows,
+           layout->window[0].name, layout->window[1].name,
+           layout->window[2].name, layout->window[3].name);
   }
   if (probe == 14) {
     // Immediate memory snapshot at root-device start, before the userspace that triggers jetsam.
@@ -3532,7 +3547,7 @@ bool NativeUfs::startRoot (IOService *provider)
   native_ufs_root_step = 3;
   if (layout->manifestStatus != 0) {
     rootDiagnosticFailure ("root manifest rejected");
-    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
+    IOLog ("NativeUfs: no valid root manifest in unixnu (status %u, magic %08x %08x)\n",
            layout->manifestStatus, layout->magic0, layout->magic1);
     IOFree (layout, sizeof (RootLayout));
     return false;

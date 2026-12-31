@@ -57,7 +57,11 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
     bool match = ((smr ^ stream) & 0xffff & ~mask) == 0;
     bool translates = ((s2cr >> 16) & 3) == 0;
     bool ourBank = translates && (s2cr & 255) == p.bank;
-    bool canMove = translates && (s2cr & 255) < banks && (s2cr & 255) + movable >= banks;
+    // SM-X710 board 04: only the observed firmware UFS handoff is an
+    // exception to the warm-reset range. Never repurpose the source bank.
+    const bool samsungUfs = movable && stream == 0x60 && banks == 70 && i == 2 &&
+                            smr == 0x80000060U && s2cr == 2 && p.bank != 2;
+    bool canMove = translates && (s2cr & 255) < banks && ((s2cr & 255) + movable >= banks || samsungUfs);
     if (match) {
       ++matches;
       if (matches > 1 || mask || (!ourBank && !canMove)) {
@@ -86,7 +90,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
 // warm reset) can still point another stream at that bank; rather than refuse to boot, the next banks down are tried, each held to the same checks
 // (no other valid stream maps it, translation off). When none will do and a dedicated bank was asked for (startFromTop), the banks are gone through
 // once more and our own stream's entry may be moved: a warm reset leaves it on the bank an earlier run took, which that search skips or refuses.
-// Only an unmasked single entry on a bank this search hands out, or on one above it, moves. Any other refusal (a mapping of our stream elsewhere, no
+// Only an unmasked single entry on a bank this search hands out, or on one above it, moves, except for the exact Samsung UFS handoff above. Any other refusal (a mapping of our stream elsewhere, no
 // free group, unsupported geometry) is final and is reported as the first attempt saw it.
 template <class Read>
 static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned startFromTop = 0)

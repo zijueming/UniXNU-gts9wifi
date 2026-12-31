@@ -77,7 +77,7 @@ static void boot_log_check(void *, wait_result_t)
 
 // ---- UFS benchmark (ufs-bench=1) ---------------------------------------------------------------------------------------
 // The same tests as the Linux reader's ufsbench (fixed-seed xorshift per test and worker, so both read the same LBAs): random reads of
-// 4 KiB to 1 MiB at queue depth 1, 8 and 32, then sequential reads, inside the flashed root image of userdata (from 1 MiB, 14304 MiB),
+// 4 KiB to 1 MiB at queue depth 1, 8 and 32, then sequential reads, inside the flashed root image of unixnu (from 1 MiB, 14304 MiB),
 // through the driver's partition read path (native_ufs_part_read: 128 KiB commands from the slot pool). Queue depth N = N kernel threads
 // with one read each. It runs before the boot goes on, prints one line per test into the message buffer, reads the UniPro link
 // attributes, waits for two log rounds to put it on UFS and then restarts into fastboot. Nothing is written.
@@ -170,7 +170,11 @@ void ufsBench(void)
   if (!&native_ufs_part_find || !&native_ufs_part_read) { printf("ufsbench: driver exports missing\n"); return; }
   for (unsigned waited = 0; waited < 300 && !boot_log_rounds; ++waited) IOSleep(100);   // the log writer is running
   uint32_t lun = 0; uint64_t part = 0, partBlocks = 0;
-  if (!native_ufs_part_find("userdata", &lun, &part, &partBlocks)) { printf("ufsbench: no userdata\n"); return; }
+  if (!native_ufs_part_find("unixnu", &lun, &part, &partBlocks)) { printf("ufsbench: no unixnu\n"); return; }
+  constexpr uint64_t skip = (1ULL << 20) / 4096, blocks = (14304ULL << 20) / 4096;
+  if (lun != 0 || partBlocks < skip + blocks || part > UINT32_MAX - skip - blocks) {
+    printf("ufsbench: unexpected unixnu geometry\n"); return;
+  }
   uint8_t *probe = static_cast<uint8_t *>(IOMallocAligned(4096, 4096));
   if (!probe) return;
   if (&native_ufs_dme_get) {
@@ -184,8 +188,8 @@ void ufsBench(void)
       printf("ufsbench dme %#x=%#x%s\n", attribute, value, ok ? "" : " (failed)");
     }
   }
-  const uint64_t first = part + (1ULL << 20) / 4096, blocks = (14304ULL << 20) / 4096;
-  printf("ufsbench userdata lun=%u first=%llu blocks=%llu region=%llu+%llu\n", lun, (unsigned long long)part,
+  const uint64_t first = part + skip;
+  printf("ufsbench unixnu lun=%u first=%llu blocks=%llu region=%llu+%llu\n", lun, (unsigned long long)part,
          (unsigned long long)partBlocks, (unsigned long long)first, (unsigned long long)blocks);
   BenchWorker *workers = static_cast<BenchWorker *>(IOMallocZero(sizeof(BenchWorker) * 32));
   if (!workers) { printf("ufsbench: no memory\n"); return; }

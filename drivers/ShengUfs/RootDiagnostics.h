@@ -5,6 +5,7 @@ struct UfsRootDiagnostics {
   const char *stage = "not started";
   uint64_t dma = 0, list = 0, lba = 0, first = 0, last = 0;
   uint64_t windowBytes = 0, policyCount = 0, reads = 0, failures = 0;
+  uint32_t initialHcs = 0, lastUic = 0, lastUicResult = 0;
   uint32_t cap = 0, version = 0, hcs = 0, hce = 0, doorbell = 0, interrupt = 0;
   uint32_t smr = 0, s2cr = 0, cbar = 0, sctlr = 0;
   uint32_t type = 0, opcode = 0, lun = 0, command = 0, ocs = 0xff, scsi = 0xffff;
@@ -32,8 +33,9 @@ static inline int formatUfsRootDiagnostics(char *buffer, size_t capacity,
     "PROTOCOL reject=%u residual=%u sense=%06x SMMU slot=%u id1=%x\n"
     "QUEUE rsr=%x ahit=%x polls=%u dbSeen=%x isSeen=%x isBefore=%x contiguous=%llx\n"
     "FAULT global=%x->%x syn=%x cb=%x->%x syn=%x far=%llx id2=%x cba2r=%x\n"
+    "HANDOFF hcs=%08x uiccmd=%08x arg2=%08x\n"
     "UIC pa=%08x dl=%08x net=%08x tr=%08x dme=%08x\n"
-    "GPT/read lba=%llx userdata=%llx..%llx magic=%08x %08x manifest=%u\n"
+    "GPT/read lba=%llx unixnu=%llx..%llx magic=%08x %08x manifest=%u\n"
     "WINDOWS found=%u prepared=%u published=%u bytes=%llx policies=%llu verify=%08x\n"
     "IO reads=%llu failures=%llu pubPhase=%u window=%u\n",
     title, reason, d.stage, d.result, d.cap, d.version, d.hcs, d.hce, d.doorbell, d.interrupt,
@@ -42,7 +44,8 @@ static inline int formatUfsRootDiagnostics(char *buffer, size_t capacity,
     d.protocol, d.residual, d.sense, d.smmuSlot, d.smmuId1,
     d.runStop, d.ahit, d.polls, d.dbSeen, d.isSeen, d.isBefore, (unsigned long long)d.contiguous,
     d.gfsrBefore, d.gfsr, d.gsyn, d.fsrBefore, d.fsr, d.fsyn, (unsigned long long)d.far,
-    d.smmuId2, d.cba2r, d.uic[0], d.uic[1], d.uic[2], d.uic[3], d.uic[4],
+    d.smmuId2, d.cba2r, d.initialHcs, d.lastUic, d.lastUicResult,
+    d.uic[0], d.uic[1], d.uic[2], d.uic[3], d.uic[4],
     (unsigned long long)d.lba, (unsigned long long)d.first, (unsigned long long)d.last,
     d.magic0, d.magic1, d.manifest, d.windows, d.prepared, d.published,
     (unsigned long long)d.windowBytes, (unsigned long long)d.policyCount, d.verify,

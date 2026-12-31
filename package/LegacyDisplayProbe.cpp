@@ -536,7 +536,6 @@ void native_legacy_display_probe(void) {
 void native_legacy_display_late_probe(void);
 extern void native_hid_input_probe(void);
 extern void native_keystore_probe(void);
-extern void native_touch_probe(void);
 extern void sheng_cpufreq_probe(void);
 extern void sheng_thermal_probe(void) __attribute__((weak_import));       // ThermalProbe.cpp, thermal=1
 extern void sheng_thermal_level_probe(void) __attribute__((weak_import)); // ThermalLevel.cpp, thermal-level=1
@@ -545,8 +544,6 @@ extern void sheng_gpu_pool_probe(void) __attribute__((weak_import));      // Gpu
 extern void sheng_gpu_power_probe(void);
 extern "C" void sheng_video_probe(void) __attribute__((weak_import));
 extern "C" void sheng_camera_probe(void) __attribute__((weak_import));
-extern void sheng_wifi_probe(void);
-extern void sheng_bluetooth_probe(void) __attribute__((weak_import));
 extern void sheng_usb_probe(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_ethernet_probe(void) __attribute__((weak_import));   // macOS builds only (ShengEthernet.cpp)
@@ -554,7 +551,6 @@ extern "C" void sheng_software_aes_probe(void) __attribute__((weak_import));   /
 #endif
 extern void sheng_adsp_probe(void);
 extern void sheng_battery_probe(void);
-extern void sheng_audio_probe(void);
 extern void sheng_buttons_probe(void);
 extern void sheng_backlight_probe(void);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -703,9 +699,8 @@ void native_legacy_display_late_probe(void) {
     sheng_gpu_power_probe();
     if (sheng_video_probe) sheng_video_probe();
     if (sheng_camera_probe) sheng_camera_probe();
-    native_touch_probe();
-    sheng_wifi_probe();
-    if (sheng_bluetooth_probe) sheng_bluetooth_probe();
+    // SM-X710 board 04: STM FTS1BA90A on I2C and QCA6490. The donor
+    // Novatek SPI and WCN7850 probes must never run on this hardware.
     if (sheng_usb_probe) sheng_usb_probe();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (sheng_ethernet_probe) sheng_ethernet_probe();
@@ -713,7 +708,7 @@ void native_legacy_display_late_probe(void) {
     sheng_adsp_probe();
     if (sheng_dp_probe) sheng_dp_probe();
     sheng_battery_probe();
-    sheng_audio_probe();
+    // Four CS35L45 amplifiers, incompatible with the donor six-CS35L43 setup.
     sheng_buttons_probe();
     sheng_backlight_probe();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
