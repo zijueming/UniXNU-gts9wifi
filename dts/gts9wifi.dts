@@ -39,9 +39,12 @@
 &cpu7 { unixnu,cluster-type = "P"; };
 
 // Samsung X710ZCU5CYH4 vendor_boot, confirmed on board-id 04.
-// The UniXNU GIC binding has a fourth (affinity) cell.
+// NativeUfs attaches SPI 265 (INTID 297) directly via armcpu_spi_attach.
+// Keep the Linux interrupt reference out of the Apple device tree.
+// Otherwise IODTGetICellCounts dereferences a null parent during IOKit init.
 &ufs {
-    interrupts = <0 265 4 0>;
+    /delete-property/ interrupts;
+    /delete-property/ interrupt-parent;
     lanes-per-direction = <2>;
     dma-coherent;
     phys = <&ufsphy>;
