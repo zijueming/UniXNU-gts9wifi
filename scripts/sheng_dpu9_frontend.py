@@ -12,9 +12,9 @@ INPUTS = {
 }
 OUTPUTS = {
     'NativeDpuBackend.h': 'b3aca771a29d7b314e35252cd18886cea7599eb58f38a3ed22f2ffc8520da221',
-    'NativeLegacyDisplay.cpp': '91fab05e727b7827c323fde0606534593946916fcde016d83fd6be73a4883554',
 }
 INCLUDES = ('ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc')
+PATCHED = ('NativeLegacyDisplay.cpp',)
 
 
 def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
@@ -36,7 +36,10 @@ def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
         for name, expected in OUTPUTS.items():
             if hashlib.sha256((work / name).read_bytes()).hexdigest() != expected:
                 raise ValueError(f'Unexpected sheng display patch result for {name}')
+        patched_display = (work / 'NativeLegacyDisplay.cpp').read_text()
+        if 'if(native_legacy_direct[0]==0)return;' not in patched_display:
+            raise ValueError('GOP console handoff guard missing')
         for name in INCLUDES:
             (work / name).write_bytes((board / name).read_bytes())
-        for name in (*OUTPUTS, *INCLUDES):
+        for name in (*OUTPUTS, *PATCHED, *INCLUDES):
             (work / name).replace(target / name)

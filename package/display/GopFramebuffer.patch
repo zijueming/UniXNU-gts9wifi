@@ -597,3 +597,16 @@
          native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
          return accepted;
      }
+
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -5462,6 +5462,9 @@ public:
+     // still read 3 an hour and a half after boot). Stopped before the pause, the kernel also cancels the timer.
+     void handOffConsole() {
+         if(consoleReleased)return;
++        // Keep the GOP scanout alive while frames use the CPU-copy path.
++        // A validation callback can run before any real scanout flip.
++        if(native_legacy_direct[0]==0)return;
+         consoleReleased=true;
+         vc_progress_set(FALSE,0);
+         PE_initialize_console(nullptr,kPEDisableScreen);
