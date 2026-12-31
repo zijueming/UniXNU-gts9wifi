@@ -553,6 +553,7 @@ extern void sheng_adsp_probe(void);
 extern void sheng_battery_probe(void);
 extern void sheng_buttons_probe(void);
 extern void sheng_backlight_probe(void);
+extern "C" void sheng_bluetooth_probe(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_devauth_probe(void) __attribute__((weak_import));   // macOS builds only (ShengDevauthProbe.cpp), keyboard=1
 #endif
@@ -708,6 +709,11 @@ void native_legacy_display_late_probe(void) {
     sheng_adsp_probe();
     if (sheng_dp_probe) sheng_dp_probe();
     sheng_battery_probe();
+    // SM-X710 carries a QCA6490 controller on GENI UART14.  The module is
+    // present in the macOS link, but it must be started explicitly after the
+    // board power hooks have been installed.  The probe remains boot-arg gated
+    // by bluetooth=1 and is a no-op for the default desktop entry otherwise.
+    if (sheng_bluetooth_probe) sheng_bluetooth_probe();
     // Four CS35L45 amplifiers, incompatible with the donor six-CS35L43 setup.
     sheng_buttons_probe();
     sheng_backlight_probe();

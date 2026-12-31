@@ -260,7 +260,7 @@ def compile_cpp(src, dst, extra=(), *, record=False):
 frontend = OUT / 'sheng-gop'
 paired = MACOS and BUILD == '26C5035r' and HAS_PLANAR_IOSURFACE
 if paired:
-    from sheng_dpu9_frontend import INCLUDES, OUTPUTS, stage_frontend
+    from sheng_dpu9_frontend import INCLUDES, OUTPUTS, PATCHED, stage_frontend
 
     gop = ROOT / 'drivers/GopFramebuffer'
     display = ROOT / 'kits/sheng/display'
@@ -1303,7 +1303,7 @@ sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h',
 
 if paired:
     sources += [ROOT / 'scripts/sheng_dpu9_frontend.py', display / 'GopFramebuffer.patch']
-    sources += [frontend / name for name in (*OUTPUTS, *INCLUDES)]
+    sources += [frontend / name for name in (*OUTPUTS, *PATCHED, *INCLUDES)]
 
 
 def source_name(path):
