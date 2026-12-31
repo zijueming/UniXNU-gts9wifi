@@ -294,6 +294,7 @@ jobs:
             git -C "$dst" checkout -q --detach FETCH_HEAD
           }
           pids=()
+          fetch_board_driver RamBlock          847e7207056bd9d2b93543b43cc272fdf6ebf57d & pids+=($!)
           fetch_board_driver Ath12kWifi        247804bdb864f8ac7c7f3f105ed00954ebaae171 & pids+=($!)
           fetch_board_driver QcaBluetooth      2e10ce0cb3282d24ba511dc3ac11b9d108ec2073 & pids+=($!)
           fetch_board_driver QcomDwc3          61dec8a73bf578217fca406339cb4948a5466fa8 & pids+=($!)
@@ -304,12 +305,14 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid"
           done
+          git -C ../device/drivers/RamBlock apply ../../scripts/gts9wifi-ramblock.patch
           python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
 
           ./unixnu defconfig gts9wifi_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           ./unixnu tree --os macos-27
           TREE="$(pwd)/out/gts9wifi/macos-27.3-26C5035r/gts9wifi_macos/tree"
+          grep -q 'x710-ram-data' "$TREE/drivers/RamBlock/NativeRamBlock.cpp"
           mkdir -p "$TREE/.cache/firmware/gts9wifi-gpu"
           OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
           "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:ARTIFACT_KEY \
