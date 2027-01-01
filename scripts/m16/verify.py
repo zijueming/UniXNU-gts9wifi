@@ -74,7 +74,11 @@ def verify(dest, source, loader, codec, bands=None):
     assert new['boot'] == {'default':'xnu', 'timeout':3} and not new['kits']['autoload']
     extra = []
     if io_probe:
-        extra = ['observe','identify']
+        if board:
+            assert info['touch_id'] is None
+            assert info['touch_hid_enabled'] is False and info['x710_wifi_firmware_added'] is False
+        else:
+            extra = ['observe','identify']
         if info['touch_id'] is not None:
             assert 0 < info['touch_id'] < 65535
             extra.append('events')
@@ -86,7 +90,7 @@ def verify(dest, source, loader, codec, bands=None):
             k = (payload/b.KERNEL).read_bytes()
             assert all(x in k for x in (b.PAIRED.encode(),b.COMBINED.encode(),b'[display xs1]',b'[display xs2]',b' gates1 '))
             if board:
-                assert b.BOARD.encode() in k and b' board1 ' in k
+                assert b.BOARD.encode() in k and b' board2 ' in k
             assert info['default_args'] == new['entry'][0]['args']
     assert [e['id'] for e in new['entry']] == ['xnu','control',*extra,'reset','shutdown']
     for entry in new['entry'][2+len(extra):]:
@@ -121,7 +125,7 @@ def verify(dest, source, loader, codec, bands=None):
     assert 'data-reset' not in str(new) and 'gpu-power=0' not in str(new)
     print('PASS desktop and selected diagnostics, distinct tags and no reset of Data')
     service_test(after[-1][2], [*lines,old['default_args']], timing_test or bool(bands))
-    if io_probe:
+    if extra:
         active = [e['args'] for e in new['entry'][2:-2]]
         service_test(after[-1][2], [active[0],active[1],old['default_args']], True)
         if len(active)==3:

@@ -62,7 +62,7 @@ def display_service(timing_test=False, bands=False, io_probe=False, paired=False
     if bands:
         tags = (PAIRED,COMBINED)+IO_TAGS if paired else BAND_TAGS + ((COMBINED,)+IO_TAGS if io_probe else ())
         if board:
-            tags = (BOARD,PAIRED)+IO_TAGS
+            tags = (BOARD,PAIRED)
         match = '|'.join(f'*" build-tag={tag} "*' for tag in tags)
     command = (
         'args=$(/usr/sbin/sysctl -n kern.bootargs) || exit 1\n'
@@ -89,6 +89,7 @@ def add_service(blob, timing_test=False, bands=False, io_probe=False, paired=Fal
 
 def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None, paired=False, board=False):
     check(not board or paired, "board inventory needs paired mode")
+    check(not board or touch_id is None, 'board profile forbids active touch tests')
     check(not paired or io_probe, 'paired requires combined profile')
     check(not io_probe or bands, 'I/O diagnostics require the M16.3 baseline')
     check(touch_id is None or (io_probe and 0 < touch_id < 0xffff), 'invalid touch ID')
@@ -119,11 +120,12 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
                            ('control', 'M16.5 B - M16.4 single pixel writes', COMBINED)]
         if board:
             entries[:2] = [('xnu', 'M16.6 - STM and Wi-Fi resource check', BOARD),
-                           ('control', 'M16.5 A - paired writes', PAIRED)]
-        entries += [('observe', 'X710 - inspect touch and PCIe (read only)', IO_TAGS[0]),
-                    ('identify', 'X710 - read STM ID and inspect PCIe', IO_TAGS[1])]
-        if touch_id is not None:
-            entries.append(('events', 'X710 - 15s touch counters and PCIe', IO_TAGS[2]))
+                           ('control', 'M16.5 settings - same kernel', PAIRED)]
+        else:
+            entries += [('observe', 'X710 - inspect touch and PCIe (read only)', IO_TAGS[0]),
+                        ('identify', 'X710 - read STM ID and inspect PCIe', IO_TAGS[1])]
+            if touch_id is not None:
+                entries.append(('events', 'X710 - 15s touch counters and PCIe', IO_TAGS[2]))
     for key, title, tag in entries:
         tokens = args[:-2] + ['log-power=1', 'build-tag=' + tag, args[-1]]
         if timing_test:
@@ -219,7 +221,7 @@ def bands_kernel(stage, payload, io_probe=False, paired=False, board=False):
     if paired:
         check(io_probe and PAIRED.encode() in k and b'[display xs2]' in k and b' gates1 ' in k, 'missing paired write path')
     if board:
-        check(paired and BOARD.encode() in k and b' board1 ' in k,'missing board inventory')
+        check(paired and BOARD.encode() in k and b' board2 ' in k,'missing board inventory')
     for key, name in [('data_ramdisk', 'scratch-data.img'), ('trust_cache', KERNEL+'.trustcache'),
                       ('gpu_addon', ADDON)]:
         check(sha((payload/name).read_bytes()) == ci[key+'_sha256'], 'review changed CI payload: '+name)
@@ -231,6 +233,7 @@ def bands_kernel(stage, payload, io_probe=False, paired=False, board=False):
 
 def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, touch_id=None, paired=False, board=False):
     check(not board or paired, "--board requires --paired")
+    check(not board or touch_id is None, 'board profile forbids active touch tests')
     check(not paired or io_probe, '--paired requires --io-stage')
     check(not io_probe or bands, 'missing prepared I/O build')
     check(not (timing_test and bands), 'choose a single experiment')

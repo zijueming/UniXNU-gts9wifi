@@ -37,7 +37,7 @@ def exercise(out,tmp):
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'GeniI2c.c','-o','geni-arm.o')
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'QcomRpmh.c','-o','rpmh-arm.o')
     obj=(tmp/'probe.o').read_bytes()
-    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board1 '))
+    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board2 '))
     assert b'__mod_init_func' not in obj
     print('PASS arm64e Mach-O with mock XNU declarations, real GENI C object')
     print(run('llvm-size','probe.o','geni-arm.o','rpmh-arm.o').strip())
@@ -56,7 +56,7 @@ def exercise(out,tmp):
     for line in result.splitlines():
         if line.startswith('PASS'):print(line)
     samples=[r for r in result.splitlines() if r.startswith('[x710 io2]')]
-    assert len(samples)==6 and " board1 " in samples[0] and " gates1 " in samples[1]
+    assert len(samples)==6 and " board2 " in samples[0] and " gates1 " in samples[1]
     (out/'board-simulated.txt').write_text(samples.pop(0)+'\n')
     (out/'simulated.txt').write_text('\n'.join(samples)+'\n')
     return samples[1:],samples[0]
@@ -120,7 +120,18 @@ def menus(old,rows,observed,out):
     layout=tomllib.loads(selected.decode())
     current,baseline5=layout['entry'][:2]
     assert current['args']==primary['args'].replace('X710M165','X710M166')
-    assert baseline5['args']==primary['args'] and layout['entry'][2:]==profile['entry'][2:]
+    assert baseline5['args']==primary['args'] and layout['entry'][2:]==profile['entry'][-2:]
+    assert [e['id'] for e in layout['entry']]==['xnu','control','reset','shutdown']
+    opts=dict(bands=True,io_probe=True,paired=True,board=True)
+    for tid in (0,1,0x1234,65534):
+        require_error(lambda:build.menu_from(old,touch_id=tid,**opts))
+        require_error(lambda:build.build(None,None,None,touch_id=tid,**opts))
+    for e in (current,baseline5):
+        assert {'xi=1','xb=1','dpu-scanout=0','fb-half=2'} <= set(e['args'].split())
+        assert not any(t.startswith('ti=') for t in e['args'].split())
+    assert all(tag.encode() not in build.display_service(**opts) for tag in build.IO_TAGS)
+    assert hashlib.sha256(paired).hexdigest()=='bfa9f8a65a9993322354f771f058e3288f9ca8caacbec2a288b15a4f8dfd82b7'
+    print('PASS restricted board menu, active modes rejected, unchanged M16.5 menu')
     verify.service_test(build.display_service(bands=True,io_probe=True,paired=True,board=True),
                         [current['args'],baseline5['args'],control['args']],True)
     row=(out/'board-simulated.txt').read_text()
@@ -130,12 +141,42 @@ def menus(old,rows,observed,out):
     assert record['database']=='parsed' and len(record['resources'])==10 and record['hw_gating']==['S_AHB']
     assert record['touch_blockers']==['missing-vote','clock-off','pin-mux','line-low']
     assert record['wifi_blockers']==['missing-vote','clock-off','domain-off','enable-or-reset']
-    require_error(lambda:parse_board(row.split(' board1')[0]))
-    require_error(lambda:parse_board(row.replace('board1 5 1023','board1 5 1024')))
-    require_error(lambda:parse_board(row.rsplit(' ',1)[0]+' 0'))
+    require_error(lambda:parse_board(row.split(' board2')[0]))
+    require_error(lambda:parse_board(row.replace('board2 5 1023','board2 5 1024')))
+    require_error(lambda:parse_board(row.replace('284 204','284 0')))
+    require_error(lambda:parse_board(row.strip().rsplit(' ',1)[0]))
+    old_row=row.strip().rsplit(' ',2)[0].replace(' board2 ',' board1 ')
+    assert parse_board(old_row)['wifi_gpio_disagreement'] is None
+    assert record['wifi_gpio_compared']==[] and record['wifi_gpio_disagreement'] is None
+    def readback(outputs,levels,known,latch):
+        return analyze.board_report(f'5 1023 1 {outputs} {levels} 0 1 1 {known} {latch}',None,2)
+    for latch in (0,8,64,72):
+        for raw in (0,8,64,72):
+            d=readback(72,raw,72,latch)
+            assert d['wifi_gpio_disagreement']==[gpio for bit,gpio in ((8,80),(64,94)) if (raw^latch)&bit]
+            assert d['wifi_gpio_compared']==[80,94] and not d['rails_enabled_verified']
+    assert readback(8,64,8,8)['wifi_gpio_disagreement']==[80]
+    assert readback(72,0,0,0)['wifi_gpio_disagreement'] is None
+    require_error(lambda:readback(8,0,72,0))
+    require_error(lambda:readback(72,0,8,64))
+    require_error(lambda:readback(1,1,1,1))
+    def evidence(*lines):
+        return analyze.io_report(lines,build.BOARD,current['args'])
+    before=row.split(' gates1 ')[0]
+    early=row.split(' gates1 ')[1].split(' board2 ')[0].split()[1:9]
+    first=before+' gates1 1 '+' '.join(early)+' 0'*8
+    for phase,report in [('missing',evidence()),('no-gates',evidence(before)),('initial',evidence(first))]:
+        assert report['board_stage']==phase and not report['board_sample_valid'] and not report['board_sample_complete']
+    assert evidence(before,first,row,row)['board_sample_valid']
+    assert evidence(row.replace('gates1 2 ','gates1 3 '))['board_stage']=='timeout'
+    invalid=evidence(row.split(' board2 ')[0]+' board2 1 0 0 0 0 0 1 1 0 0')
+    assert invalid['board_sample_complete'] and not invalid['board_sample_valid']
+    for end in (first,before,old_row):
+        require_error(lambda:evidence(row,end))
+    print('PASS board2 raw/latch matrix, invalid fields, legacy board1, missing/invalid/late records')
     require_error(lambda:analyze.analyze(capture(primary,row),profile))
     assert analyze.board_report('2 0 0 0 0 0 1 1',None)['resources'] is None
-    blocked=row.replace('board1 5 1023','board1 5 895')
+    blocked=row.replace('board2 5 1023','board2 5 895')
     assert 'smpg5' not in parse_board(blocked)['resources']
     print('PASS M16.6 SHLOG inventory and independent validation of blocker masks')
     upper=tomllib.loads(menu(65534).decode())

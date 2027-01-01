@@ -281,6 +281,30 @@ static void boardTests() {
     assert(b.db==DbParsed && b.found==1023 && b.valid && b.hwGated==2);
     assert(b.touchBlock==(NoVote|BranchOff|PinMux|LinesLow) && b.wifiBlock==(NoVote|BranchOff|DomainOff|ResetOrEnable));
     assert(!opens[2] && !opens[3] && !opens[4] && opens[5]==1 && !prepares);
+    boardSetup();
+    pins[80*0x400]=pins[94*0x400]=0x200;
+    pins[80*0x400+1]=2; // latch high, input low
+    pins[94*0x400+1]=1; // latch low, input high
+    run(TClock,WPower);
+    assert(b.gpioKnown==0x48 && b.gpioLatch==8 && (b.levels&0x48)==0x40);
+    assert((latest.late.pins&9)==1 && !prepares);
+    boardSetup();pins[80*0x400]=0x204;pins[94*0x400]=0;
+    run(TClock,WPower);assert(!b.gpioKnown && !b.gpioLatch);
+    boardSetup();pins[80*0x400]=0x200;pins[95*0x400]=0xffffffffu;
+    run(TClock,WPower);assert(!b.valid && !b.gpioKnown && !b.gpioLatch);
+    // Conservative maxima for a read-only report, including a 32-bit PCI ID.
+    auto saved=latest;
+    latest.mode=Observe;latest.t=7;latest.w=9;latest.tOff=31;latest.wOff=63;latest.gdsc=3;
+    latest.pins=31;latest.irq=3;latest.protocol=255;latest.pcie=0xffffffffu;latest.link=65535;
+    latest.reason=255;latest.btSample=1;latest.btClockOff=1;latest.btMux=65535;
+    latest.gateStage=3;latest.early=latest.late={31,63,255,31,63,3,31,1};
+    latest.board={DbParsed,1023,1,511,511,3,511,511,72,72};
+    char sample[256];
+    unsigned length=x710_io_report(sample,sizeof sample);
+    assert(length && length==strlen(sample) && length<sizeof sample && strstr(sample," board2 "));
+    assert(!x710_io_report(sample,length) && x710_io_report(sample,length+1)==length);
+    printf("PASS maximum-width observer report %u/256 bytes before NUL\n",length);
+    latest=saved;
     boardSetup();failAt=0x81c60000;run(TClock,WPower);assert(b.db==DbMap && b.wifiBlock==Unknown);
     boardSetup();noMemory=true;run(TClock,WPower);assert(b.db==DbMemory);noMemory=false;
     boardSetup();commandDb[1]=0;run(TClock,WPower);assert(b.db==DbInvalid && !b.found);
@@ -289,6 +313,9 @@ static void boardTests() {
     boardSetup();pins[95*0x400]=0xffffffffu;run(TClock,WPower);assert(!b.valid && b.touchBlock==Unknown);
     boardSetup();pins[45*0x400]=512;run(TClock,WPower);assert(b.touchBlock&LineDriven);
     boardSetup();buildTag="X710M165";run(TClock,WPower);assert(!opens[5] && !b.db);
+    for(unsigned wrong:{2u,3u}) {
+        boardSetup();xi=wrong;x710_io_start();assert(!started && !prepares);
+    }
     boardSetup();buildTag="X710M166X";x710_io_start();assert(!started);
     puts("PASS STM ownership/rollback model, read-only QCA6490 resource inventory and invalid inputs");
 }

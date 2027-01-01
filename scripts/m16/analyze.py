@@ -132,11 +132,13 @@ def gate_report(line):
     return dict(stage=('pending','initial','transfer-threshold','timeout')[stage],early=early,late=late)
 
 
-def board_report(line, late):
+def board_report(line, late, version=1):
     tokens=line.split()
-    require(len(tokens)==8 and all(x.isascii() and x.isdigit() and len(x)<=4 for x in tokens),
+    require(version in (1,2) and len(tokens)==(10 if version==2 else 8) and all(x.isascii() and x.isdigit() and len(x)<=4 for x in tokens),
             'bad board report')
-    db,found,valid,outputs,levels,hw,t,w=map(int,tokens)
+    db,found,valid,outputs,levels,hw,t,w=map(int,tokens[:8])
+    known,latch=map(int,tokens[8:]) if version==2 else (0,0)
+    require(not (known&~(outputs&0x48)) and not (latch&~known),'invalid GPIO readback')
     require(1<=db<=5 and 0<=found<1024 and (db==5 or not found) and valid in (0,1) and
             outputs<512 and levels<512 and hw<4 and (valid or not (outputs or levels or hw)),
             'invalid inventory')
@@ -153,7 +155,13 @@ def board_report(line, late):
         expected_w=sum(bit for bit,missing in ((2,found&0x37c!=0x37c),(4,late['wifi_votes']!=63),
             (8,late['wifi_clock_off']),(64,late['wifi_domains']!=3),(128,late['wifi_pins']&9!=9)) if missing)
     require((t,w)==(expected_t,expected_w),'inconsistent board blockers')
-    return dict(database=('none','map-error','allocation-error','invalid','alias','parsed')[db],
+    # Board bits 3/6 are GPIO 80/94. The gates word uses a different layout.
+    # A missing comparison must never look like matched input and latch.
+    return dict(format=version, gpio_sample_valid=bool(valid),
+                wifi_gpio_compared=selected(known,pins) if valid and version==2 else None,
+                wifi_gpio_latch_high=selected(latch,pins) if known else None,
+                wifi_gpio_disagreement=selected((latch^levels)&known,pins) if known else None,
+                database=('none','map-error','allocation-error','invalid','alias','parsed')[db],
                 resources=selected(found,names) if db==5 else None,
                 gpio_outputs=selected(outputs,pins) if valid else None,
                 gpio_inputs_high=selected(levels,pins) if valid else None,
@@ -199,12 +207,19 @@ def io_report(rows, tag, args):
                 mux_76_79=[(mux>>(4*i))&15 for i in range(4)] if sample else None,hci_verified=False)
         if separator:
             require(tag in ('X710M165','X710M166') and v2,'unexpected gate sample')
-            values,suffix,board=gates.partition(' board1 ')
+            version=2 if ' board2 ' in gates else 1
+            values,suffix,board=gates.partition(f' board{version} ')
             r['gates']=gate_report(values)
             complete=r['gates']['stage']!='initial'
             require(bool(suffix)==(tag=='X710M166' and complete),'unexpected or missing board sample')
             if suffix:
-                r['board']=board_report(board,r['gates']['late'])
+                r['board']=board_report(board,r['gates']['late'],version)
+        if tag=='X710M166' and last:
+            if 'board' in last:
+                require(r==last,'changed or regressed final board sample')
+            if 'gates' in last:
+                require('gates' in r and last['gates']['early']==r['gates']['early'],
+                        'changed or missing initial gate sample')
         pci = r['pci_dword']
         valid_vendor = (pci & 65535) not in (0,65535)
         expected_state = 9 if pci==0x110317cb else 8 if valid_vendor else 7
@@ -232,6 +247,13 @@ def io_report(rows, tag, args):
         last['touch_status']=TOUCH[last['touch']]
         last['wifi_status']=WIFI[last['wifi']]
         last['touch_activity_seen']=bool(last['presses'] or last['moves'] or last['releases'])
+    if tag=='X710M166':
+        final=last and last.get('board')
+        phase='missing' if not last else 'no-gates' if 'gates' not in last else last['gates']['stage']
+        valid=bool(final and final['database']=='parsed' and final['gpio_sample_valid']
+                   and last['gates']['early'] and last['gates']['late'])
+        # Completeness describes telemetry only. A timeout is never proof of desktop activity.
+        result.update(board_stage=phase, board_sample_complete=bool(final), board_sample_valid=valid)
     result['last']=last
     return result
 

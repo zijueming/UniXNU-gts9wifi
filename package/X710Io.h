@@ -65,6 +65,7 @@ struct GateSample {
 };
 struct Board {
     unsigned db,found,valid,outputs,levels,hwGated,touchBlock,wifiBlock;
+    unsigned gpioKnown,gpioLatch;
 };
 struct Report {
     Board board;

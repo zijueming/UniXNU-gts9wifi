@@ -216,7 +216,7 @@ static void touch(Report &r,const volatile uint32_t *gcc,const volatile uint32_t
     for(unsigned i=count;i>0;--i)p[regs[i-1]/4]=saved[i-1];
 }
 
-// Only the combined M16.5 observer requests the extra measurements.
+// Only M16.5 and M16.6 request the second observation.
 // The second sample never opens GENI, DBI or a PCI config window.
 constexpr unsigned Recheck=1u<<24;
 static GateSample gates(const volatile uint32_t *gcc,const volatile uint32_t *tlmm) {
@@ -255,20 +255,26 @@ static void inventory(Board &board) {
 }
 static void inspectBoard(Board &b,const GateSample &s,const volatile uint32_t *gcc,
                          const volatile uint32_t *tlmm) {
-    inventory(b);
     // SDA, SCL, IRQ, WLAN_EN, BT_EN, SW_CTRL, PERST, CLKREQ, WAKE.
     constexpr unsigned lines[]={44,45,25,80,81,82,94,95,96};
-    unsigned outputs=0,levels=0;
+    unsigned outputs=0,levels=0,known=0,latch=0;
     for(unsigned i=0;i<9;++i) {
         const unsigned cfg=tlmm[lines[i]*0x400],io=tlmm[lines[i]*0x400+1];
         if(cfg==0xffffffffu || io==0xffffffffu){evaluate(b,{});return;}
         outputs|=((cfg>>9)&1u)<<i;
         levels|=(io&1u)<<i;
+        // Compare bits of one IO word only for GPIO outputs on WLAN_EN/PERST.
+        // A readback mismatch is ambiguous and says nothing about rail voltage.
+        if((lines[i]==80 || lines[i]==94) && !(cfg&0x3cu) && (cfg&0x200u)) {
+            known|=1u<<i;
+            latch|=((io>>1)&1u)<<i;
+        }
     }
     // The AHB branches can report CLK_OFF while idle under HW_CTL.
     const unsigned master=gcc[0x2327c/4],slave=gcc[0x23280/4];
     if(master!=0xffffffffu && slave!=0xffffffffu) {
         b.valid=1;b.levels=levels;b.outputs=outputs;
+        b.gpioKnown=known;b.gpioLatch=latch;
         b.hwGated=((master>>1)&1u)|(slave&2u);
     }
     evaluate(b,s);
@@ -299,6 +305,8 @@ static void worker(void *arg,wait_result_t) {
             // It is a timing marker, never evidence of a visible desktop.
             for(unsigned i=0;i<150 && native_legacy_transfer_calls<200;++i)IOSleep(500);
             r.gateStage=native_legacy_transfer_calls>=200?2:3;
+            // Keep the 128 KiB database copy outside the two adjacent reads.
+            if(opts&BoardCheck)inventory(r.board);
             r.late=gates(gcc.p,tlmm.p);
             if(opts&BoardCheck)inspectBoard(r.board,r.late,gcc.p,tlmm.p);
         }
@@ -360,7 +368,7 @@ extern "C" unsigned x710_io_report(char *row,unsigned cap) {
     const unsigned pos=unsigned(n)+unsigned(m);
     const auto &d=r.board;
     if(!d.db)return pos;
-    const int k=snprintf(row+pos,cap-pos," board1 %u %u %u %u %u %u %u %u",
-        d.db,d.found,d.valid,d.outputs,d.levels,d.hwGated,d.touchBlock,d.wifiBlock);
+    const int k=snprintf(row+pos,cap-pos," board2 %u %u %u %u %u %u %u %u %u %u",
+        d.db,d.found,d.valid,d.outputs,d.levels,d.hwGated,d.touchBlock,d.wifiBlock,d.gpioKnown,d.gpioLatch);
     return k>0 && unsigned(k)<cap-pos?pos+unsigned(k):0;
 }

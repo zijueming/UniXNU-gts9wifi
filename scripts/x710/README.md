@@ -65,12 +65,16 @@ The analyzer returns io.last and io.snapshots for these tags. A null last result
 
 Use `--io-stage <stage> --paired --board` only with a kernel built from this
 branch. For staging, pass `bands=True, io_probe=True, paired=True, board=True`
-to `menu_from`. The first entry is X710M166, the second is X710M165.
+to `menu_from`. The only XNU entries are X710M166 and X710M165.
+They share the new kernel. The second selects the old display settings.
+Keep the verified M16.5 image separately for rollback. The board menu
+rejects --touch-id and omits the standalone I/O entries. The legacy kernel
+tags remain available for other profiles.
 Both use the M16.5 paired conversion, producer wait and readback checks.
 Existing image menus remain byte-identical with the new flag omitted.
 This profile does not program the Samsung display or activate radios or HID.
 
-Only X710M166 appends `board1` to the final gates report. It reads the reserved
+Only X710M166 appends `board2` to the final gates report. It reads the reserved
 command database in aligned words, calls the existing QcomRpmh parser on
 a private snapshot, and reports resource presence, pin direction, input
 levels, hardware gating and missing prerequisites. This is a name lookup,
@@ -86,6 +90,16 @@ Mainline lists S5G, which is tracked as a candidate only. Treat smpg4,
 ldoe1 and ldoe3 as shared with storage, and ldob15, smpe4, smpg6, smpg4
 as shared with Bluetooth. Ordinary enable or reset operations from the donor
 board do not account for these users.
+
+The analyzer still reads board1. Board2 appends two masks in board GPIO
+order. Bits 3 and 6 indicate comparable WLAN_EN and PERST outputs (GPIO
+mux and output enable), then their high output latches. Input and latch
+are extracted from the same IO read. A null wifi_gpio_disagreement means
+no eligible comparison. Check wifi_gpio_compared for partial coverage.
+A mismatch flags uncertainty. Check board_stage, board_sample_complete
+and board_sample_valid separately. A timeout can yield valid telemetry
+without establishing desktop activity. Presence of a resource name, valid
+telemetry and an empty blocker list cannot establish that hardware works.
 
 The identifier acquisition template in X710Resources.h currently has a
 host-only owner. Its simulated clock and mux acquisition calls the existing
