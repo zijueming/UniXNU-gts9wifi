@@ -104,6 +104,8 @@ def run_suite(gop, old, output):
         for opts in [(0,a,2,0),(1,b,2,0),(1,a+'X',2,0),(2,b,1,0),(1,a,2,2),(2,'X710r10',2,0)]:
             assert not run(*opts,0)
         live = run(1,a,2,0,1)
+        assert run(1,'X710M164',2,0,1)==live
+        assert not run(2,'X710M164',2,0,0)
         static = run(2,b,2,0,2)
         run(2,b,2,0,2,True)
         print('PASS ASan/UBSan live, disabled, 20480 and padded, alternating, nonfinite, CPU and post-write faults, hold, resume, cancel, ring wrap')

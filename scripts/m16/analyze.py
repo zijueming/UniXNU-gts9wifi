@@ -112,10 +112,11 @@ IO_FIELDS = ('mode touch wifi touch_clock_off wifi_clock_off wifi_domains wifi_p
 
 
 def io_report(rows, tag, args):
-    mode = IO_TAGS.index(tag)+1
+    mode = 1 if tag=='X710M164' else IO_TAGS.index(tag)+1
     tokens = args.split()
     require([s for s in tokens if s.startswith('xi=')] == [f'xi={mode}'], 'I/O menu mode mismatch')
-    require(not {'xb','touch','wifi','bluetooth','swipe','touch-hid'}.intersection(t.split('=')[0] for t in tokens),
+    require([t for t in tokens if t.startswith('xb=')]==(['xb=1'] if tag=='X710M164' else []), 'wrong display path')
+    require(not {'touch','wifi','bluetooth','swipe','touch-hid'}.intersection(t.split('=')[0] for t in tokens),
             'conflicting board probe')
     ids = [s[3:] for s in tokens if s.startswith('ti=')]
     require((mode != 3 and not ids) or (mode == 3 and len(ids)==1 and ids[0].isdigit()
@@ -123,12 +124,13 @@ def io_report(rows, tag, args):
     last = None
     count = 0
     for row in rows:
-        reports = [s for s in row.splitlines() if s.startswith('[x710 io1]')]
+        reports = [s for s in row.splitlines() if s.startswith(('[x710 io1]','[x710 io2]'))]
         require(len(reports)<=1, 'duplicate I/O report')
         if not reports:
             continue
         words = reports[0].split()[2:]
-        require(len(words)==len(IO_FIELDS) and all(w.isascii() and w.isdigit() and len(w)<=10 for w in words),
+        v2=reports[0].startswith('[x710 io2]')
+        require(len(words)==len(IO_FIELDS)+(3 if v2 else 0) and all(w.isascii() and w.isdigit() and len(w)<=10 for w in words),
                 'malformed I/O report')
         r = dict(zip(IO_FIELDS,map(int,words)))
         require(max(r.values())<=0xffffffff and r['mode']==mode and r['touch']<len(TOUCH) and
@@ -137,6 +139,12 @@ def io_report(rows, tag, args):
                 r['geni_protocol']<=255 and r['link_status']<=65535 and r['device_id']<=65535 and
                 r['peak_contacts']<=10 and r['first_raw_quadrant']<=4 and r['batches']<=1500,
                 'invalid I/O fields')
+        if v2:
+            sample,off,mux=map(int,words[-3:])
+            require(sample<=1 and off<=1 and mux<=65535 and (sample or not (off or mux)), 'bad BT observation')
+            r['bluetooth']=dict(sampled=bool(sample),uart14_clock_off=bool(off) if sample else None,
+                bt_enable=(r['wifi_pins']>>1)&1 if sample else None,shared_control=(r['wifi_pins']>>2)&1 if sample else None,
+                mux_76_79=[(mux>>(4*i))&15 for i in range(4)] if sample else None,hci_verified=False)
         pci = r['pci_dword']
         valid_vendor = (pci & 65535) not in (0,65535)
         expected_state = 9 if pci==0x110317cb else 8 if valid_vendor else 7
@@ -199,7 +207,16 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    if summary['tag'] in IO_TAGS:
+    if summary['tag']=='X710M164':
+        require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1','xi=1'}<=set(choices[0]['args'].split()),
+                'inconsistent combined mode')
+        summary['bands']=band_report(rows,summary['tag'])
+        stats=[line.split()[2:] for row in rows for line in row.splitlines() if line.startswith('[display xs1]')]
+        require(all(len(line)==5 and all(x.isascii() and x.isdigit() and int(x)<2**32 for x in line)
+                    for line in stats),'invalid fence summary')
+        fields=('ready','deferred','resumed','timeout','unavailable')
+        summary['display_sync']=dict(zip(fields,map(int,stats[-1]))) if stats else None
+    if summary['tag'] in IO_TAGS or summary['tag']=='X710M164':
         summary['io'] = io_report(rows,summary['tag'],choices[0]['args'])
     return summary
 

@@ -27,6 +27,7 @@ LABEL = 'org.unixnu.x710.display-awake'
 JOB = 'Library/LaunchDaemons/' + LABEL + '.plist'
 ON, OFF = 'X710M161', 'X710M16B'
 BAND_TAGS = ('X710M163A', 'X710M163B')
+COMBINED = 'X710M164'
 IO_TAGS = ('X710IOP', 'X710IOI', 'X710IOE')
 KERNEL = 'kernel.macho'
 IMAGE = 'Mu-gts9wifi-M16.1-display-boot.img'
@@ -55,7 +56,7 @@ def display_service(timing_test=False, bands=False, io_probe=False):
     # An intentional exit on rollback/control must not cause a launchd retry.
     match = '*" build-tag=X710M162 "*|*" build-tag=X710M162C "*' if timing_test else f'*" build-tag={ON} "*'
     if bands:
-        match = '|'.join(f'*" build-tag={tag} "*' for tag in BAND_TAGS + (IO_TAGS if io_probe else ()))
+        match = '|'.join(f'*" build-tag={tag} "*' for tag in BAND_TAGS + ((COMBINED,)+IO_TAGS if io_probe else ()))
     command = (
         'args=$(/usr/sbin/sysctl -n kern.bootargs) || exit 1\n'
         'case " $args " in\n'
@@ -103,6 +104,7 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
         entries = [('xnu', 'M16.3 A - live desktop band probes', BAND_TAGS[0]),
                    ('control', 'M16.3 B - one 10s static color grid', BAND_TAGS[1])]
     if io_probe:
+        entries[0] = ('xnu', 'M16.4 - GPU sync + Wi-Fi BT and touch checks', COMBINED)
         entries += [('observe', 'X710 - inspect touch and PCIe (read only)', IO_TAGS[0]),
                     ('identify', 'X710 - read STM ID and inspect PCIe', IO_TAGS[1])]
         if touch_id is not None:
@@ -116,7 +118,9 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
         if bands:
             # NativeLegacyDisplay defaults locked to 1. Keep the same software cadence.
             tokens.remove('vsync-fixed=1')
-            if tag in IO_TAGS:
+            if tag==COMBINED:
+                tokens[-2:-2] = ['dpu-scanout=0','xb=1','xi=1']
+            elif tag in IO_TAGS:
                 tokens[-2:-2] = ['dpu-scanout=0', 'xi='+str(1+IO_TAGS.index(tag))]
                 if key == 'events':
                     tokens.insert(-2, 'ti='+str(touch_id))
@@ -196,7 +200,7 @@ def bands_kernel(stage, payload, io_probe=False):
     check(all(marker in k for marker in (b'[display xb1]', b'X710M163A', b'X710M163B', b'x710-ram-data')),
           'missing M16.3 kernel probes')
     if io_probe:
-        check(b'[x710 io1]' in k, 'kernel lacks SM-X710 touch and PCIe diagnostics')
+        check(all(v in k for v in (b'[x710 io2]',b'[display xs1]',COMBINED.encode())), 'kernel lacks SM-X710 touch and PCIe diagnostics')
     for key, name in [('data_ramdisk', 'scratch-data.img'), ('trust_cache', KERNEL+'.trustcache'),
                       ('gpu_addon', ADDON)]:
         check(sha((payload/name).read_bytes()) == ci[key+'_sha256'], 'review changed CI payload: '+name)
@@ -214,7 +218,7 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
     check(sha(boot) == R10 and sha(tiano.read_bytes()) == TIANO, 'input digest')
     version = 'M16.3' if bands else ('M16.2' if timing_test else 'M16.1')
     if io_probe:
-        version = 'M16-io'
+        version = 'M16.4'
     header, shim, packed, dtb = unpack_boot(boot)
     original = split_chunks(packed)
     dest.mkdir(exist_ok=False, parents=True)
@@ -278,7 +282,7 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
         if bands:
             img = dest / IMAGE.replace('M16.1-display', 'M16.3-bands')
         if io_probe:
-            img = dest / IMAGE.replace('M16.1-display', 'M16-io-probe')
+            img = dest / IMAGE.replace('M16.1-display', 'M16.4-combined')
         img.write_bytes(bytes(h) + pad(stream, 4096))
         h2, s2, p2, d2 = unpack_boot(img.read_bytes())
         check(h2[:8]+h2[12:] == header[:8]+header[12:] and s2[:16]+s2[24:] == shim[:16]+shim[24:]

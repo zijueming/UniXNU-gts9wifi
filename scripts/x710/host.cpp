@@ -76,6 +76,8 @@ bool PE_parse_boot_argn(const char *name,void *dst,unsigned n) {
     assert(n==4);
     if(!strcmp(name,"xi"))*static_cast<unsigned *>(dst)=xi;
     else if(!strcmp(name,"ti"))*static_cast<unsigned *>(dst)=ti;
+    else if(!strcmp(name,"fb-half"))*static_cast<unsigned *>(dst)=2;
+    else if(!strcmp(name,"dpu-scanout"))*static_cast<unsigned *>(dst)=0;
     else if(conflict && !strcmp(conflict,name))*static_cast<unsigned *>(dst)=1;
     else return false;
     return true;
@@ -174,6 +176,11 @@ int main() {
     reset(0);x710_io_start();assert(!started);
     reset();buildTag="X710M163A";x710_io_start();assert(!started);
     reset(3);ti=0;x710_io_start();assert(!started);
+    reset();buildTag="X710M164";conflict="xb";
+    gccRegs[0x1e754/4]=offBit;
+    for(unsigned i=0;i<4;++i)pins[(76+i)*0x400]=(i+1)*4;
+    run(TReady,WTarget);assert(!prepares && latest.btSample && latest.btClockOff && latest.btMux==0x4321);
+    reset();gccRegs[0x1e754/4]=0xffffffffu;run(TReady,WTarget);assert(!latest.btSample);
     reset();conflict="wifi";x710_io_start();assert(!started);
     reset();conflict="touch";x710_io_start();assert(!started);
     reset();run(TReady,WTarget,true);assert(!prepares && opens[3]==1);

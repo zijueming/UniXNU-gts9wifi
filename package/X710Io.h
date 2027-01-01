@@ -61,6 +61,7 @@ static inline unsigned normal(unsigned v,unsigned maximum) {
 struct Report {
     unsigned mode,t,w,tOff,wOff,gdsc,pins,irq,protocol,devId,pcie,link,reason;
     unsigned batches,presses,moves,releases,peak,other,quadrant;
+    unsigned btSample,btClockOff,btMux;
     void update(const Frame &f) {
         ++batches;
         presses=f.presses;moves=f.moves;releases=f.releases;peak=f.peak;other=f.other;

@@ -63,8 +63,9 @@ static unsigned slot(const void *ptr) {
     for(unsigned i=0;i<4;++i)if(!seen[i] || seen[i]==ptr){seen[i]=ptr;return i+1;}
     return 0;
 }
+static unsigned cachedMode;
 static unsigned mode() {
-    static unsigned cached;
+    auto &cached=cachedMode;
     unsigned m=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
     if(!m) {
         unsigned xb=0,half=0,dpu=2;
@@ -78,9 +79,28 @@ static unsigned mode() {
         m=3;
         if(half==2 && dpu==0 && ((xb==1 && !strcmp(tag,"X710M163A")) ||
                                 (xb==2 && !strcmp(tag,"X710M163B"))))m=xb;
+        if(half==2 && dpu==0 && xb==1 && !strcmp(tag,"X710M164")) {
+            unsigned xi=0;
+            if(PE_parse_boot_argn("xi",&xi,sizeof xi) && xi==1)m=4;
+        }
         __atomic_store_n(&cached,m,__ATOMIC_RELEASE);
     }
-    return m<=2?m:0;
+    return m==4?1:(m<=2?m:0);
+}
+static inline bool combined() {
+    return mode()==1 && __atomic_load_n(&cachedMode,__ATOMIC_ACQUIRE)==4;
+}
+enum Decision {Copy,Retry,Skip};
+static unsigned readyNow,readyLate,noFence,timedOut,deferred;
+static inline Decision decide(bool available,bool complete,bool slow,bool resuming) {
+    if(!available){__atomic_fetch_add(&noFence,1u,__ATOMIC_RELAXED);return Skip;}
+    if(complete) {
+        __atomic_fetch_add(resuming?&readyLate:&readyNow,1u,__ATOMIC_RELAXED);
+        return Copy;
+    }
+    if(slow){__atomic_fetch_add(&timedOut,1u,__ATOMIC_RELAXED);return Skip;}
+    if(!resuming)__atomic_fetch_add(&deferred,1u,__ATOMIC_RELAXED);
+    return Retry;
 }
 // PM transitions, blanks or a different presentation path end an active trial.
 // A blank before the first eligible frame does not disable the test.
@@ -188,6 +208,16 @@ struct Probe {
 };
 static Probe probe;
 } // namespace x710
+
+extern "C" unsigned x710_sync_report(char *out,unsigned cap) {
+    using namespace x710;
+    if(!combined())return 0;
+    const int n=snprintf(out,cap,"[display xs1] %u %u %u %u %u",
+        __atomic_load_n(&readyNow,__ATOMIC_RELAXED),__atomic_load_n(&deferred,__ATOMIC_RELAXED),
+        __atomic_load_n(&readyLate,__ATOMIC_RELAXED),__atomic_load_n(&timedOut,__ATOMIC_RELAXED),
+        __atomic_load_n(&noFence,__ATOMIC_RELAXED));
+    return n>0 && unsigned(n)<cap?unsigned(n):0;
+}
 
 // Each log tick starts at the newest retained sequence. Never wait for a writer.
 // Only scalar aggregates leave the driver. No addresses or pixel values.

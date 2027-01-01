@@ -1,11 +1,27 @@
-# SM-X710 touch and Wi-Fi bring-up
+# SM-X710 M16.4 display and radio diagnostics
 
-M16-io is based on M16.3 (328bb89). These probes do not publish input events, load Wi-Fi firmware or enable the radio. The normal two display entries remain unchanged. Build and boot a new kernel to use the extra entries. A menu copied onto an M16.3 kernel cannot run these probes.
+M16.4 extends the M16-io branch. The default X710M164 entry waits for the
+existing Adreno completion counters before reading the full-size half-float
+source, via the display workloop retry timer. After a slow fence (250 ms)
+or when the timer is missing it skips that presentation. [display xs1]
+reports immediate, deferred, resumed, timed out and unavailable counts.
+The global fences only cover submitted work. They cannot prove producer
+ownership or correct panel timing. No donor display hardware is enabled.
+
+The same entry uses xi=1 and xb=1 to collect read-only board observations.
+BT fields in [x710 io2] include validity, GCC QUP2 SE6 clock-off and the
+four mux fields of GPIO 76 through 79. Bluetooth enable and shared control
+are bits 1 and 2 in the Wi-Fi pins field. No writes to the UART, reset
+lines, clocks or rails are made by the observer. The existing active radio
+drivers remain disabled. No pairing, scanning or network connection can
+be inferred. The B grid and standalone diagnostics remain available.
+Build and boot a new kernel for the combined entry.
 
 ## Profiles
 
 | Entry | Selection | Scope |
 | --- | --- | --- |
+| xnu | X710M164, xb=1 xi=1 | GPU completion and live probes with read-only I/O observations |
 | observe | X710IOP, xi=1 | Read clock, pin, I²C and PCIe handoff status only |
 | identify | X710IOI, xi=2 | Same PCIe check, one STM device ID transaction if the bus is ready |
 | events | X710IOE, xi=3, ti=<ID> | Same PCIe check, compare the ID, then collect touch counts for up to about 15 s |
@@ -36,7 +52,7 @@ python3 -B scripts/m16/verify.py release-io "$R10_STAGE" "$DARWINBOOT" "$UNIXNU/
 python3 -B scripts/m16/analyze.py "$LOG_WINDOW" release-io/menu.toml
 ```
 
-The analyzer returns io.last and io.snapshots for these tags. A null last result means no valid observation. The new [x710 io1] record is appended after filtering when the test is enabled. It contains scalar registers and counts only. Clock-off bits are M/S AHB, core, core 2x, SE4 for touch and slave AXI, master AXI, CFG AHB, AUX, pipe, Q2A for Wi-Fi in ascending order. The pin bits are WLAN enable, BT enable, SW_CTRL, PERST and WAKE. First raw quadrant uses 1 to 4 in row-major portrait order. Zero means no point. The PCI ID is only read on a live link with an existing matching outbound CFG0 mapping. Other layouts are deliberately skipped.
+The analyzer returns io.last and io.snapshots for these tags. A null last result means no valid observation. The [x710 io2] record is appended after filtering when the test is enabled. It contains scalar registers and counts only. Clock-off bits are M/S AHB, core, core 2x, SE4 for touch and slave AXI, master AXI, CFG AHB, AUX, pipe, Q2A for Wi-Fi in ascending order. The pin bits are WLAN enable, BT enable, SW_CTRL, PERST and WAKE. First raw quadrant uses 1 to 4 in row-major portrait order. Zero means no point. The PCI ID is only read on a live link with an existing matching outbound CFG0 mapping. Other layouts are deliberately skipped.
 
 ## References
 

@@ -43,7 +43,7 @@ def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
         subprocess.run(['patch', '-f', '-s', '-F', '0', '-p1', '-i', board / 'X710Bands.patch'],
                        cwd=work, check=True, timeout=30)
         staged = (work / 'NativeLegacyDisplay.cpp').read_bytes()
-        if hashlib.sha256(staged).hexdigest() != '1b609e6d17ed759166d56b5fc10d217f1aa53c23d4aab61be961e54cef9bb418':
+        if hashlib.sha256(staged).hexdigest() != 'c2131db8e86923797935ddce9c800f9d667dc4cd17a4fe364215da15e18d091d':
             raise ValueError('Unexpected SM-X710 display instrumentation')
         patched_display = staged.decode()
         if 'if(native_legacy_direct[0]==0)return;' not in patched_display:

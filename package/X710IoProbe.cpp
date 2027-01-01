@@ -65,6 +65,20 @@ static unsigned pin(const volatile uint32_t *tlmm,unsigned n) {
     const auto p=tlmm+n*0x400;
     return (p[0]&(1u<<9))?((p[1]>>1)&1):(p[1]&1);
 }
+// Samsung bt_qca6490 shares the WLAN rails. Only observe the inherited
+// UART14 (QUP2 SE6) branch and mux. Do not access the UART, send HCI,
+// switch rails, reset the combo device, or claim it has initialized.
+static void bluetooth(Report &r,const volatile uint32_t *gcc,const volatile uint32_t *tlmm) {
+    const unsigned clock=gcc[0x1e754/4];
+    if(clock==0xffffffffu || tlmm[81*0x400]==0xffffffffu || tlmm[82*0x400]==0xffffffffu)return;
+    unsigned mux=0;
+    for(unsigned i=0;i<4;++i) {
+        const unsigned cfg=tlmm[(76+i)*0x400];
+        if(cfg==0xffffffffu)return;
+        mux|=((cfg>>2)&15u)<<(4*i);
+    }
+    r.btSample=1;r.btClockOff=clock>>31;r.btMux=mux;
+}
 static void wifi(Report &r,const volatile uint32_t *gcc,const volatile uint32_t *tlmm) {
     r.pins=pin(tlmm,80)|(pin(tlmm,81)<<1)|(pin(tlmm,82)<<2)|
            (pin(tlmm,94)<<3)|(pin(tlmm,96)<<4);
@@ -204,6 +218,7 @@ static void worker(void *arg,wait_result_t) {
     if(!gcc.open(0x100000,0x70000) || !tlmm.open(0xf100000,0x64000)){
         r.w=WMap;r.t=TMap;
     } else {
+        bluetooth(r,gcc.p,tlmm.p);
         wifi(r,gcc.p,tlmm.p);
         publish(r);
         if(r.mode==Events) {
@@ -222,8 +237,15 @@ static unsigned options() {
     char tag[32]={};
     if(!PE_parse_boot_argn("build-tag",tag,sizeof tag))return 0;
     unsigned expected=0,conflict=0;
-    const char *names[]={"touch","wifi","bluetooth","swipe","touch-hid","xb"};
+    const char *names[]={"touch","wifi","bluetooth","swipe","touch-hid"};
     for(auto name:names)if(PE_parse_boot_argn(name,&conflict,sizeof conflict))return 0;
+    if(PE_parse_boot_argn("xb",&conflict,sizeof conflict)) {
+        if(mode!=Observe || strcmp(tag,"X710M164") || conflict!=1)return 0;
+        unsigned dpu=2,half=0;
+        if(!PE_parse_boot_argn("dpu-scanout",&dpu,sizeof dpu) || dpu ||
+           !PE_parse_boot_argn("fb-half",&half,sizeof half) || half!=2)return 0;
+        return Observe;
+    }
     if(mode==Observe && !strcmp(tag,"X710IOP"))return mode;
     if(mode==Identify && !strcmp(tag,"X710IOI"))return mode;
     if(mode==Events && !strcmp(tag,"X710IOE") && PE_parse_boot_argn("ti",&expected,sizeof expected) &&
@@ -249,8 +271,8 @@ extern "C" unsigned x710_io_report(char *row,unsigned cap) {
     __atomic_store_n(&lockWord,0u,__ATOMIC_RELEASE);
     if(!r.mode)return 0;
     const int n=snprintf(row,cap,
-        "[x710 io1] %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+        "[x710 io2] %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
         r.mode,r.t,r.w,r.tOff,r.wOff,r.gdsc,r.pins,r.irq,r.protocol,r.devId,r.pcie,r.link,r.reason,
-        r.batches,r.presses,r.moves,r.releases,r.peak,r.other,r.quadrant);
+        r.batches,r.presses,r.moves,r.releases,r.peak,r.other,r.quadrant,r.btSample,r.btClockOff,r.btMux);
     return n>0 && unsigned(n)<cap?unsigned(n):0;
 }

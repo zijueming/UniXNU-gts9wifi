@@ -23,25 +23,63 @@
 +        else for(uint32_t x=0;x<width;++x)out[x]=x710::pixel(in[x],table);
      }
      return true;
-@@ -4362,4 +4359,5 @@
+@@ -4043,4 +4040,13 @@
+         gopTimedPresent=(tpMode!=0);
+         startVsync();startDirect();
++        // A CPU copy still has a GPU producer. Allocate only the existing
++        // fence retry event, without enabling the donor MDP or scanout.
++        if(primary && x710::combined() && !directOn && !ml && !fenceTimer) {
++            if(IOWorkLoop *loop=getWorkLoop()) {
++                auto timer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
++                if(timer && loop->addEventSource(timer)==kIOReturnSuccess)fenceTimer=timer;
++                else OSSafeReleaseNULL(timer);
++            }
++        }
+         if(!latchTimer && !wakeTimer) {
+             if(IOWorkLoop *loop=getWorkLoop()) {
+@@ -4362,4 +4368,5 @@
      }
      IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
 +        if(!ordinal && primary)x710::cancel();
          PmCallGuard pmGuard(this);
          if(!pmGuard.canUseLogicalPm)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
-@@ -4841,4 +4839,5 @@
+@@ -4841,4 +4848,5 @@
          }
          if(presentNotDue(request))return;
 +        if(ml)x710::cancel();
          if(ml && kickOnceMultiLayer(request))return;
          if(gpuBypassNext){gpuBypassNext=false;gpuBypass=true;}
-@@ -4853,4 +4852,5 @@
+@@ -4853,4 +4861,5 @@
          memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
          if(!surface) {
 +            x710::cancel();
              // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
              PE_Video blank={};
-@@ -4999,5 +4999,8 @@
+@@ -4920,4 +4929,23 @@
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+         }
++        // Before even the legacy centre-pixel read, wait outside the
++        // workloop gate via fenceTick. Never spin, synthesize a GPU fence
++        // or copy an unconfirmed buffer on timeout.
++        if(nativeFull && half && !directOn && !ml && width==x710::Width && height==x710::Height && x710::combined()) {
++            const bool available=fenceTimer && (&native_adreno_both_rings_fences ||
++                &native_adreno_fences_detail || &native_adreno_fences);
++            const bool resuming=fenceFor==request && fenceSince!=0;
++            const bool complete=available && gpuWrote(request,nullptr,&pendingE1);
++            const auto result=x710::decide(available,complete,fenceSlow,resuming);
++            if(result==x710::Retry){transferred=true;return;}
++            if(result==x710::Skip) {
++                if(fenceTimer)fenceTimer->cancelTimeout();
++                disarmFenceWatch();
++                fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
++                traceGpuComplete=false;pendingE1={};transferred=true;
++                finishTransfer(request,false,0);
++                return;
++            }
++        }
+         noteSurface(surface,memory);
+         if(half) {
+@@ -4999,5 +5027,8 @@
          gpuBypass=false;
          gpuPrevShadowValid=shadowValid;
 -        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
@@ -51,7 +89,7 @@
 +        if(!xb && nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
              // The GPU writes the scanout memory behind the CPU's back: prior shadow state was
              // saved above so an undelivered withdrawal can restore it safely (m2).
-@@ -5042,15 +5045,30 @@
+@@ -5042,15 +5073,30 @@
          if(half) {
              if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
 +            auto dst=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());

@@ -26,7 +26,7 @@ static bool PE_parse_boot_argn(const char *name,void *ptr,unsigned size) {
         strcpy(static_cast<char *>(ptr),tag);
     } else {
         assert(size==4);
-        *static_cast<unsigned *>(ptr)=!strcmp(name,"xb")?modeArg:!strcmp(name,"fb-half")?halfArg:dpuArg;
+        *static_cast<unsigned *>(ptr)=!strcmp(name,"xi")?1:!strcmp(name,"xb")?modeArg:!strcmp(name,"fb-half")?halfArg:dpuArg;
     }
     return true;
 }
@@ -74,6 +74,17 @@ int main(int argc,char **argv) {
     modeArg=unsigned(atoi(argv[1]));tag=argv[2];
     halfArg=unsigned(atoi(argv[3]));dpuArg=unsigned(atoi(argv[4]));
     assert(mode()==unsigned(atoi(argv[5])));
+    if(!strcmp(tag,"X710M164") && mode()) {
+        assert(combined());
+        assert(decide(true,true,false,false)==Copy);
+        assert(decide(true,false,false,false)==Retry);
+        assert(decide(true,false,false,true)==Retry);
+        assert(decide(true,true,false,true)==Copy);
+        assert(decide(true,false,true,true)==Skip);
+        assert(decide(false,false,false,false)==Skip);
+        char line[96]={};
+        assert(x710_sync_report(line,sizeof line) && !strcmp(line,"[display xs1] 1 1 1 1 1"));
+    } else assert(!combined());
     constexpr uint64_t black=0x3c00000000000000ULL,red=black|0x3c00,green=black|0x3c000000;
     const unsigned ss=Width+8,ds=Width+16;
     std::vector<uint64_t> a(ss*Height,red),b(ss*Height,green);

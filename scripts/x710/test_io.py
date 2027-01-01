@@ -36,7 +36,7 @@ def exercise(out,tmp):
         '-c',HERE/'host.cpp','-o','probe.o')
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'GeniI2c.c','-o','geni-arm.o')
     obj=(tmp/'probe.o').read_bytes()
-    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io1]',b'X710IOI',b'X710IOP',b'X710IOE'))
+    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE'))
     assert b'__mod_init_func' not in obj
     print('PASS arm64e Mach-O with mock XNU declarations, real GENI C object')
     print(run('llvm-size','probe.o','geni-arm.o').strip())
@@ -52,7 +52,7 @@ def exercise(out,tmp):
     run('g++','-std=c++17',*flags,*san,'-no-pie',HERE/'host.cpp','geni.o','record.o','-o','host')
     result=run('./host')
     print(result.strip().splitlines()[-1])
-    samples=[r for r in result.splitlines() if r.startswith('[x710 io1]')]
+    samples=[r for r in result.splitlines() if r.startswith('[x710 io2]')]
     assert len(samples)==4
     (out/'simulated.txt').write_text('\n'.join(samples)+'\n')
     return samples
@@ -67,7 +67,14 @@ def menus(old,rows,out):
     require_error(lambda:build.menu_from(old,bands=True,touch_id=4))
     baseline=tomllib.loads(build.menu_from(old,bands=True).decode())
     default=tomllib.loads(menu().decode())
-    assert default['boot']==baseline['boot'] and default['entry'][:2]==baseline['entry'][:2]
+    assert default['boot']==baseline['boot'] and default['entry'][1]==baseline['entry'][1]
+    combined=default['entry'][0]
+    assert {'xb=1','xi=1','build-tag=X710M164','dpu-scanout=0'}<=set(combined['args'].split())
+    data=analyze.analyze(capture(combined,rows[0]+'\n[display xs1] 10 4 3 1 0\n'),default)
+    assert data['io']['last']['bluetooth']['sampled'] and data['display_sync']['resumed']==3
+    assert not data['io']['last']['bluetooth']['hci_verified'] and not data['bands']['has_samples']
+    verify.service_test(build.display_service(bands=True,io_probe=True),
+                        [combined['args'],default['entry'][1]['args'],'build-tag=X710r10'],True)
     assert default['entry'][-2:]==baseline['entry'][-2:]
     assert [e['id'] for e in default['entry'][2:-2]]==['observe','identify']
     (out/'menu.toml').write_bytes(menu())
@@ -100,7 +107,7 @@ def menus(old,rows,out):
     assert analyze.io_report([],'X710IOP',args[0])['last'] is None
     (out/'simulated.json').write_text(json.dumps(dict(simulated=True,runs=parsed),indent=2)+'\n')
     print('PASS SHLOG001 v5 end-to-end, missing, mixed, malformed and wrong-ID reports')
-    print('PASS default desktop unchanged. Diagnostic argument lengths', [len(e.get('args','')) for e in upper['entry'][:-2]])
+    print('PASS M16.4 synchronized desktop and combo radio checks. Diagnostic argument lengths', [len(e.get('args','')) for e in upper['entry'][:-2]])
 
 
 def run_all(old_menu,out):
