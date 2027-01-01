@@ -26,7 +26,7 @@ static bool PE_parse_boot_argn(const char *name,void *ptr,unsigned size) {
         strcpy(static_cast<char *>(ptr),tag);
     } else {
         assert(size==4);
-        *static_cast<unsigned *>(ptr)=!strcmp(name,"xi")?1:!strcmp(name,"xb")?modeArg:!strcmp(name,"fb-half")?halfArg:dpuArg;
+        *static_cast<unsigned *>(ptr)=!strcmp(name,"xi")?(!strcmp(tag,"X710M167")?4:1):!strcmp(name,"xb")?modeArg:!strcmp(name,"fb-half")?halfArg:dpuArg;
     }
     return true;
 }
@@ -74,7 +74,7 @@ int main(int argc,char **argv) {
     modeArg=unsigned(atoi(argv[1]));tag=argv[2];
     halfArg=unsigned(atoi(argv[3]));dpuArg=unsigned(atoi(argv[4]));
     assert(mode()==unsigned(atoi(argv[5])));
-    const bool wide=(!strcmp(tag,"X710M165") || !strcmp(tag,"X710M166")) && mode();
+    const bool wide=(!strcmp(tag,"X710M165") || !strcmp(tag,"X710M166") || !strcmp(tag,"X710M167")) && mode();
     assert(wideTest()==wide);
     if((!strcmp(tag,"X710M164") && mode()) || wide) {
         assert(combined());

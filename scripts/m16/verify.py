@@ -51,7 +51,8 @@ def verify(dest, source, loader, codec, bands=None):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    board = info['version'] == 'M16.6'
+    trial = info['version'] == 'M16.7'
+    board = trial or info['version'] == 'M16.6'
     paired = board or info['version'] == 'M16.5'
     io_probe = paired or info['version'] == 'M16.4'
     assert (info['version'] == 'M16.3' or io_probe) == bool(bands)
@@ -85,24 +86,27 @@ def verify(dest, source, loader, codec, bands=None):
         assert b'[x710 io2]' in (payload/b.KERNEL).read_bytes()
         assert (extract/'unixnu.toml').read_bytes() == (dest/'menu.toml').read_bytes()
         assert b.sha((dest/'menu.toml').read_bytes()) == info['menu_sha256']
-        assert after[-1][2] == b.display_service(bands=True,io_probe=True,paired=paired,board=board)
+        assert after[-1][2] == b.display_service(bands=True,io_probe=True,paired=paired,board=board,input_trial=trial)
         if paired:
             k = (payload/b.KERNEL).read_bytes()
             assert all(x in k for x in (b.PAIRED.encode(),b.COMBINED.encode(),b'[display xs1]',b'[display xs2]',b' gates1 '))
             if board:
                 assert b.BOARD.encode() in k and b' board2 ' in k
+                if trial:
+                    assert info['input_trial']=='opt-in' and not info['pointer_tested'] and not info['keyboard_tested']
+                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input1]',b'SM-X710 Finger Pointer'))
             assert info['default_args'] == new['entry'][0]['args']
     assert [e['id'] for e in new['entry']] == ['xnu','control',*extra,'reset','shutdown']
     for entry in new['entry'][2+len(extra):]:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6')
+    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.7')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
     if bands:
         live = (b.PAIRED,b.COMBINED) if paired else (b.COMBINED,b.BAND_TAGS[1])
         if board:
-            live = (b.BOARD,b.PAIRED)
+            live = (b.BOARD,b.INPUT) if trial else (b.BOARD,b.PAIRED)
         tags = (live if io_probe else b.BAND_TAGS) + b.IO_TAGS[:len(extra)]
     for e, tag in zip(new['entry'], tags):
         assert e['type'] == 'xnu' and e['path'] == 'Payloads/kernel.macho' and e['initrd'] == 'Payloads/scratch-data.img'
@@ -115,6 +119,8 @@ def verify(dest, source, loader, codec, bands=None):
             option = 'xb=1' if e['id'] == 'xnu' else 'xb=2'
             if tag in (b.BOARD,b.PAIRED,b.COMBINED):
                 option='xb=1 xi=1'
+            if tag==b.INPUT:
+                option='xb=1 xi=4'
             if e['id'] in extra:
                 option = 'xi='+str(extra.index(e['id'])+1)
                 if e['id']=='events':

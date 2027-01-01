@@ -321,3 +321,39 @@ void native_hid_input_probe(void) {
 }
 }
 
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Called once by the SM-X710 input worker. No normal cover code can run in
+// this profile. Only the existing KeyboardCover.cpp initializer is shared.
+extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_KeyboardCover.cpp");
+extern "C" IOService *x710_pointer_new();
+extern "C" void *x710_pointer_open() {
+    if(OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily"))return nullptr;
+    const OSSymbol *name=OSSymbol::withCString("IOHIDDevice");
+    const OSMetaClass *meta=name?OSMetaClass::getMetaClassWithName(name):nullptr;
+    OSSafeReleaseNULL(name);
+    if(!meta || meta->getClassSize()!=208)return nullptr;
+    OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
+        true,false,kOSKextExcludeNone,kOSKextExcludeNone,nullptr);
+    void *module=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if(!module)return nullptr;
+    sheng_keyboard_cover_static_init();
+    if(OSMetaClass::postModLoad(module))return nullptr;
+    auto match=IOService::serviceMatching("IOHIDResource");
+    IOService *owner=match?IOService::waitForMatchingService(match,5000000000ULL):nullptr;
+    IOService *hid=owner?x710_pointer_new():nullptr;
+    if(hid) {
+        bool attached=hid->init() && hid->attach(owner);
+        if(!attached || !hid->start(owner)) {
+            if(attached)hid->detach(owner);
+            OSSafeReleaseNULL(hid);
+        }
+    }
+    OSSafeReleaseNULL(owner);OSSafeReleaseNULL(match);
+    return hid;
+}
+extern "C" void x710_pointer_close(void *ctx) {
+    auto hid=static_cast<IOService *>(ctx);
+    if(hid){hid->terminate();hid->release();}
+}
+#endif

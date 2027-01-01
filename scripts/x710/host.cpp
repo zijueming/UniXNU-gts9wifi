@@ -91,7 +91,8 @@ bool PE_parse_boot_argn(const char *name,void *dst,unsigned n) {
     if(!strcmp(name,"build-tag")){assert(strlen(buildTag)<n);strcpy(static_cast<char *>(dst),buildTag);return true;}
     assert(n==4);
     if(!strcmp(name,"xi"))*static_cast<unsigned *>(dst)=xi;
-    else if(!strcmp(name,"ti"))*static_cast<unsigned *>(dst)=ti;
+    else if(!strcmp(name,"ti") && ti)*static_cast<unsigned *>(dst)=ti;
+    else if(!strcmp(name,"usb") || !strcmp(name,"platform-sleep"))*static_cast<unsigned *>(dst)=0;
     else if(!strcmp(name,"fb-half"))*static_cast<unsigned *>(dst)=2;
     else if(!strcmp(name,"dpu-scanout"))*static_cast<unsigned *>(dst)=0;
     else if(conflict && !strcmp(conflict,name))*static_cast<unsigned *>(dst)=1;
@@ -100,7 +101,7 @@ bool PE_parse_boot_argn(const char *name,void *dst,unsigned n) {
 }
 
 // Interpose only on the register callbacks. Run the real GeniI2c.c state machine.
-enum Sim { Normal,Stuck,Nack,Overflow,Empty,WrongId,InvalidId };
+enum Sim { Normal,Stuck,Nack,Overflow,Empty,WrongId,InvalidId,Gesture };
 static Sim sim;
 static unsigned status,cmd,offset,words,reads;
 static uint8_t bytes[512];
@@ -118,13 +119,13 @@ static void regWrite(void *ctx,uint32_t reg,uint32_t val) {
     original.write(ctx,reg,val);
     if(reg==GENI_M_IRQ_CLEAR)status&=~val;
     if(reg==GENI_TX_FIFO) {
-        assert(val==0x22 || val==0x60 || val==0x61);
+        assert(val==0x22 || val==0x60 || val==0x61 || (xi==4 && val==0x100a0));
         cmd=val;status=GENI_M_CMD_DONE;
     }
     if(reg!=GENI_M_CMD0)return;
     assert(((val>>9)&127)==0x49);
     if((val>>27)==GENI_OP_WRITE) {
-        assert(val&GENI_STOP_STRETCH);
+        assert((val&GENI_STOP_STRETCH) || (xi==4 && se[GENI_TX_LEN/4]==3));
         status=sim==Stuck?0:sim==Nack?GENI_M_CMD_FAILURE:GENI_M_TX_WATERMARK;
         return;
     }
@@ -134,10 +135,20 @@ static void regWrite(void *ctx,uint32_t reg,uint32_t val) {
     memset(bytes,0,sizeof bytes);words=(length+3)/4;offset=0;
     if(cmd==0x22) {
         assert(length==5);
-        if(sim!=InvalidId){bytes[2]=0x12;bytes[3]=sim==WrongId?0x35:0x34;}
+        if(xi==4 && sim!=WrongId){bytes[0]='S';bytes[1]='T';bytes[2]=0x39;bytes[3]=0x36;bytes[4]=3;}
+        else if(sim!=InvalidId){bytes[2]=0x12;bytes[3]=sim==WrongId?0x35:0x34;}
     } else if(cmd==0x60) {
         assert(length==16);++reads;
-        if(sim==Overflow){bytes[0]=0x40;bytes[7]=32;}
+        if(sim==Gesture) {
+            // 100 ms between calls while IRQ is high. End with malformed FIFO.
+            if(reads==1 || reads==11 || reads==21 || reads==31)bytes[0]=0x40;
+            if(reads==9 || reads==19 || reads==29 || reads==32)bytes[0]=0xc0;
+            if(reads==1){bytes[2]=159;bytes[3]=15;}
+            if(reads==11){bytes[1]=99;bytes[3]=240;}
+            if(reads==31){bytes[1]=50;bytes[2]=80;}
+            if(reads==33){bytes[0]=0x40;bytes[7]=32;}
+        }
+        else if(sim==Overflow){bytes[0]=0x40;bytes[7]=32;}
         else if(sim!=Empty && reads==1){bytes[0]=0x40;bytes[7]=1;}
         else if(sim!=Empty && reads==2){bytes[0]=0x80;bytes[1]=50;bytes[2]=80;}
         else if(sim!=Empty && reads==3){bytes[0]=0xc0;bytes[7]=1;}
@@ -154,7 +165,7 @@ static int prepareModel(GeniI2c *g,const GeniIo *io,uint8_t address,uint32_t *co
 }
 static void reset(unsigned mode=1) {
     assert(!maps);
-    simulateHandoff=false;started=0;latest={};failAt=0;conflict=nullptr;
+    trial::state=0;simulateHandoff=false;started=0;latest={};failAt=0;conflict=nullptr;
     memset(opens,0,sizeof opens);memset(pins,0,sizeof pins);memset(se,0,sizeof se);
     memset(root,0,sizeof root);memset(gccRegs,0,sizeof gccRegs);
     cmd=words=status=offset=reads=threadCount=clockTicks=prepares=0;
@@ -319,7 +330,110 @@ static void boardTests() {
     boardSetup();buildTag="X710M166X";x710_io_start();assert(!started);
     puts("PASS STM ownership/rollback model, read-only QCA6490 resource inventory and invalid inputs");
 }
+
+struct MockSink {
+    unsigned down=0,up=0,shortcuts=0;
+    bool point(Finger p,bool press) {
+        assert(p.x<=2559 && p.y<=1599);
+        uint8_t report[6]={};
+        x710input::pointer(report,p,press);
+        assert(report[0]==1 && report[1]==unsigned(press));
+        if(press)++down;else ++up;
+        return true;
+    }
+    bool accessibility(){++shortcuts;return true;}
+};
+static unsigned opened,closed,hidReports;
+static bool forceNoHid,forceNoVote;
+extern "C" bool sm8550_gcc_update32(volatile uint32_t *v,uint32_t clear,uint32_t set) {
+    assert(v==gccRegs+0x52008/4 && ((clear==qupVotes && !set) || (set==qupVotes && !clear)));
+    if(forceNoVote)return false;
+    *v=(*v&~clear)|set;
+    gccRegs[0x184e4/4]=set?0:offBit;
+    return true;
+}
+extern "C" void *x710_pointer_open(){if(forceNoHid)return nullptr;++opened;return &opened;}
+extern "C" bool x710_pointer_emit(void *c,const uint8_t *b,unsigned n) {
+    assert(c==&opened && ((n==6 && b[0]==1) || (n==9 && b[0]==2)));
+    if(n==9)assert(!memcmp(b,x710input::panelOn,n) || !memcmp(b,x710input::panelOff,n));
+    ++hidReports;return true;
+}
+extern "C" void x710_pointer_close(void *c){assert(c==&opened);++closed;}
+static void trialSetup() {
+    boardSetup();buildTag="X710M167";xi=4;ti=0;
+    se[GENI_M_IRQ_EN/4]=se[GENI_SE_IRQ_EN/4]=0;
+    pins[44*0x400+1]=pins[45*0x400+1]=1;
+    gccRegs[0x52008/4]=0x81;
+    forceNoHid=forceNoVote=false;
+}
+static void trialRun(trial::Stage expected,bool restore=true) {
+    uint32_t copy[sizeof se/4];memcpy(copy,se,sizeof se);
+    unsigned c=gccRegs[0x52008/4],a=pins[44*0x400],b=pins[45*0x400];
+    x710_io_start();x710_io_start();
+    assert(threadCount==1 && !maps && opened==closed && trial::state==unsigned(expected));
+    char text[256];assert(x710_io_report(text,sizeof text) && !strncmp(text,"[x710 input1] ",14));
+    if(restore) {
+        assert(gccRegs[0x52008/4]==c && pins[44*0x400]==a && pins[45*0x400]==b);
+        for(auto reg:trial::savedRegs)assert(copy[reg/4]==se[reg/4]);
+    }
+}
+static void inputTests() {
+    using namespace x710input;
+    uint8_t id[5]={'S','T',0x39,0x36,3};
+    assert(signature(id));for(auto &v:id){v^=1;assert(!signature(id));v^=1;}
+    for(unsigned rot:{1u,2u}) {
+        Surface s;MockSink k;
+        Finger a={0,2559,true},b={1599,0,true},center={800,1280,true};
+        if(rot==2){Finger t=a;a=b;b=t;}
+        auto hold=[&](unsigned n,Finger p,uint64_t now) {
+            assert(s.event(k,n,1,p,now) && s.event(k,n,3,p,now+900));
+        };
+        hold(0,a,0);assert(!s.rotation);
+        hold(9,b,1000);assert(s.rotation==rot && !k.down && !k.up);
+        hold(0,rot==1?Finger{0,0,true}:Finger{1599,2559,true},2000);
+        assert(k.shortcuts==1 && !k.down && !k.up);
+        assert(s.event(k,0,1,center,3100) && s.event(k,0,2,a,3200) && s.event(k,0,3,a,3300));
+        assert(k.down==2 && k.up==2 && !s.down);
+        assert(s.event(k,0,1,center,4000) && s.event(k,1,1,center,4100) && !s.down);
+        assert(s.event(k,0,3,center,4200) && s.event(k,1,3,center,4300));
+        assert(s.event(k,0,1,center,5000) && s.tick(k,7600) && !s.down);
+        uint8_t batch[32]={0x40};batch[7]=1;batch[16]=0xc0;batch[1]=54;batch[2]=70;
+        unsigned before=k.down;
+        assert(s.batch(k,batch,32,8100) && k.down==before+1 && !s.down);
+        batch[16]=0xff;batch[7]=2;assert(!s.batch(k,batch,32,8200));
+        uint8_t buf[6];pointer(buf,landscape(a,rot==1),true);
+        assert(!buf[2]&&!buf[3]&&!buf[4]&&!buf[5]);
+        pointer(buf,landscape(b,rot==1),false);
+        assert(buf[2]==255&&buf[3]==127&&buf[4]==255&&buf[5]==127);
+    }
+    puts("PASS both rotations, two-corner calibration, tap, drag, release, no typing, gesture, bad batch, lost release");
+    trialSetup();buildTag="X710M166";x710_io_start();assert(!started);
+    trialSetup();conflict="keyboard";x710_io_start();assert(!started);
+    trialSetup();ti=123;x710_io_start();assert(!started);
+    trialSetup();native_legacy_transfer_calls=0;trialRun(trial::NoDisplay);
+    trialSetup();commandDb[1]=0;trialRun(trial::NoBoard);
+    trialSetup();forceNoVote=true;trialRun(trial::NoClock);
+    trialSetup();pins[44*0x400]=512;trialRun(trial::InUse);
+    trialSetup();gccRegs[0x52008/4]|=1u<<26;trialRun(trial::InUse);
+    trialSetup();se[GENI_SCL_COUNTERS/4]=0;trialRun(trial::NoTiming);
+    trialSetup();se[GENI_STATUS/4]=1;trialRun(trial::Busy);
+    trialSetup();se[GENI_FW_REVISION/4]=0;trialRun(trial::NoProtocol);
+    trialSetup();pins[45*0x400+1]=0;trialRun(trial::LinesLow);assert(!prepares);
+    trialSetup();sim=WrongId;trialRun(trial::WrongChip);assert(!opened && !reads);
+    trialSetup();forceNoHid=true;trialRun(trial::NoHid);assert(!opened && !reads);
+    trialSetup();sim=Overflow;trialRun(trial::BadFrame);
+    trialSetup();sim=Empty;trialRun(trial::Stopped);assert(!hidReports);
+    trial::Sink sink;sink.ctx=x710_pointer_open();assert(sink.accessibility() && hidReports==2);
+    x710_pointer_close(sink.ctx);
+    trialSetup();sim=Gesture;pins[25*0x400+1]=1;
+    trialRun(trial::BadFrame);
+    assert(hidReports==7 && reads==33 && opened==closed);
+    puts("PASS integration: mock GENI chip handshake, scan command, calibration, system shortcut, click, release and exit");
+    puts("PASS X710M167 gated GENI and clock owner simulation, ID refusal, no power writes, HID failure and cleanup");
+}
+
 int main() {
+    inputTests();
     boardTests();
     reset(0);x710_io_start();assert(!started);
     reset();buildTag="X710M163A";x710_io_start();assert(!started);

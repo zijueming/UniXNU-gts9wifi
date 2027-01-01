@@ -179,6 +179,31 @@ def menus(old,rows,observed,out):
     blocked=row.replace('board2 5 1023','board2 5 895')
     assert 'smpg5' not in parse_board(blocked)['resources']
     print('PASS M16.6 SHLOG inventory and independent validation of blocker masks')
+    # The original M16.6 menu remains the same. Input is a separate
+    # second boot item, not an alias for any observer or standalone I/O mode.
+    assert hashlib.sha256(selected).hexdigest()=='bb61700aa81157f80782de2fe6dd06aff27eba963929b4342df6814cfd701701'
+    require_error(lambda:build.menu_from(old,bands=True,io_probe=True,paired=True,input_trial=True))
+    require_error(lambda:build.menu_from(old,touch_id=0x3936,input_trial=True,**opts))
+    inp=build.menu_from(old,input_trial=True,**opts)
+    (out/'input.toml').write_bytes(inp)
+    trial=tomllib.loads(inp.decode())
+    assert trial['entry'][0]==current and trial['entry'][2:]==layout['entry'][2:]
+    active=trial['entry'][1]
+    assert active['args']==current['args'].replace('X710M166','X710M167').replace('xi=1','xi=4')
+    assert len(active['args'].encode())==995 and trial['boot']['default']=='xnu'
+    service=build.display_service(input_trial=True,**opts)
+    verify.service_test(service,[current['args'],active['args'],baseline5['args']],True)
+    def trial_report(line):
+        return analyze.analyze(capture(active,line),trial)['input_trial']
+    assert trial_report('')['last']=='missing'
+    assert trial_report('[x710 input1] 10')['last']=='lines-low'
+    assert trial_report('[x710 input1] 16')['last']=='calibrate'
+    assert trial_report('[x710 input1] 17')==dict(last='active',stages=['active'],
+                                                    desktop_response_verified=False,keyboard_verified=False)
+    require_error(lambda:trial_report('[x710 input1] 23'))
+    require_error(lambda:trial_report('[x710 input1] 17 2'))
+    require_error(lambda:trial_report(row))
+    print('PASS M16.7 secondary entry, guarded status reporting, unchanged M16.6 default and no keystroke data')
     upper=tomllib.loads(menu(65534).decode())
     assert max(len(e.get('args','')) for e in upper['entry'])<1000
     full=tomllib.loads(menu(0x1234).decode())

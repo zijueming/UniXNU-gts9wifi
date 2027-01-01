@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SM-X710 diagnostics. Firmware retains ownership of power, clocks, reset and
-// routing. No donor SPI, PCI configuration writes, BAR access or DMA.
+// SM-X710 diagnostics and a separate opt-in SE4 finger input experiment.
+// No donor SPI, PCI configuration writes, BAR access or DMA.
 #include "X710Io.h"
 #include "GeniI2c.h"
 #include "X710Resources.h"
@@ -337,8 +337,18 @@ static unsigned options() {
 }
 } // namespace x710io
 
+#include "X710Trial.h"
+
 extern "C" void x710_io_start(void) {
     using namespace x710io;
+    if(trial::enabled()) {
+        if(__atomic_exchange_n(&started,1u,__ATOMIC_ACQUIRE))return;
+        trial::mark(trial::Waiting);
+        thread_t thread=nullptr;
+        if(kernel_thread_start(trial::worker,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+        else trial::mark(trial::Stopped);
+        return;
+    }
     const unsigned opts=options();
     if(!opts || __atomic_exchange_n(&started,1u,__ATOMIC_ACQUIRE))return;
     Report r={};r.mode=opts&255;publish(r);
@@ -349,6 +359,7 @@ extern "C" void x710_io_start(void) {
 }
 extern "C" unsigned x710_io_report(char *row,unsigned cap) {
     using namespace x710io;
+    if(__atomic_load_n(&trial::state,__ATOMIC_ACQUIRE))return trial::report(row,cap);
     if(!__atomic_load_n(&started,__ATOMIC_ACQUIRE) || __atomic_exchange_n(&lockWord,1u,__ATOMIC_ACQUIRE))return 0;
     const Report r=latest;
     __atomic_store_n(&lockWord,0u,__ATOMIC_RELEASE);

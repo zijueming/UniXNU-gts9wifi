@@ -289,11 +289,27 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    if summary['tag'] in COMBINED_TAGS:
-        require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1','xi=1'}<=set(choices[0]['args'].split()),
+    trial=summary['tag']=='X710M167'
+    if trial:
+        names=('missing','waiting','no-display','map-error','no-board','in-use','no-clock','no-protocol',
+               'no-timing','mux-failed','lines-low','busy','no-answer','wrong-chip','no-hid','no-scan',
+               'calibrate','active','read-failed','bad-frame','hid-failed','restore-failed','stopped')
+        stages=[]
+        for row in rows:
+            reports=[s for s in row.splitlines() if s.startswith('[x710 ')]
+            require(len(reports)<=1,'multiple input records')
+            if reports:
+                m=re.fullmatch(r'\[x710 input1\] ([1-9][0-9]?)',reports[0])
+                require(m and int(m[1])<len(names),'malformed input stage')
+                v=names[int(m[1])]
+                if not stages or v!=stages[-1]:stages.append(v)
+        summary['input_trial']=dict(stages=stages,last=stages[-1] if stages else 'missing',
+                                    desktop_response_verified=False,keyboard_verified=False)
+    if summary['tag'] in COMBINED_TAGS or trial:
+        require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1','xi=4' if trial else 'xi=1'}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        paired=summary['tag'] in ('X710M165','X710M166')
+        paired=summary['tag'] in ('X710M165','X710M166','X710M167')
         prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
         if paired:

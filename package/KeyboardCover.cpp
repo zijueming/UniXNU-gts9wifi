@@ -476,3 +476,39 @@ extern "C" void sheng_keyboard_cover_output_sink(void (*sink)(void *, uint8_t), 
     gOutputContext = context;
     __atomic_store_n(&gOutputSink, sink, __ATOMIC_RELEASE);
 }
+
+#if NATIVE_COVER_POINTER
+// SM-X710 uses only the existing IOHIDDevice build environment. No WN8030
+// initialization, keyboard-transport calls or debug ring on this path.
+#include "X710Surface.h"
+class X710FingerPointer : public IOHIDDevice {
+    OSDeclareDefaultStructors(X710FingerPointer)
+public:
+    OSString *newTransportString() const override {return OSString::withCString("I2C");}
+    OSString *newProductString() const override {return OSString::withCString("SM-X710 Finger Pointer");}
+    OSNumber *newVendorIDNumber() const override {return OSNumber::withNumber(0ULL,32);}
+    OSNumber *newProductIDNumber() const override {return OSNumber::withNumber(0x0710,32);}
+    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
+        if(!out)return kIOReturnBadArgument;
+        *out=IOBufferMemoryDescriptor::withBytes(x710input::descriptor,sizeof(x710input::descriptor),kIODirectionNone);
+        return *out?kIOReturnSuccess:kIOReturnNoMemory;
+    }
+    bool start(IOService *provider) override {
+        return setProperty("HIDDefaultBehavior",true) && IOHIDDevice::start(provider);
+    }
+    bool emit(const uint8_t *bytes,unsigned n) {
+        if(isInactive() || !bytes || (n!=6 && n!=9))return false;
+        IOBufferMemoryDescriptor *packet=IOBufferMemoryDescriptor::withBytes(bytes,n,kIODirectionNone);
+        if(!packet)return false;
+        auto rc=handleReport(packet,kIOHIDReportTypeInput,0);
+        packet->release();
+        return rc==kIOReturnSuccess;
+    }
+};
+OSDefineMetaClassAndStructors(X710FingerPointer, IOHIDDevice)
+extern "C" IOService *x710_pointer_new() {return new X710FingerPointer;}
+extern "C" bool x710_pointer_emit(void *device,const uint8_t *bytes,unsigned n) {
+    auto pointer=OSDynamicCast(X710FingerPointer,static_cast<IOService *>(device));
+    return pointer && pointer->emit(bytes,n);
+}
+#endif

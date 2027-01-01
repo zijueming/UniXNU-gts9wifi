@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM-X710: input processing only. No retained traces, typed characters or passwords.
+#pragma once
+#include "X710Io.h"
+
+namespace x710input {
+using x710io::Finger;
+static inline bool signature(const uint8_t *id) {
+    // This tablet's Samsung fts_read_chip_id boot record, verified twice before scanning.
+    return id && id[0]=='S' && id[1]=='T' && id[2]==0x39 && id[3]==0x36 && id[4]==3;
+}
+static inline unsigned diff(unsigned a,unsigned b) {return a>b?a-b:b-a;}
+static inline unsigned corner(Finger p) {
+    if(p.x<240 && p.y>=2176)return 1;  // top left, clockwise
+    if(p.x>=1360 && p.y<384)return 2;  // top left, counterclockwise
+    return 0;
+}
+// The user first holds the top left, then the bottom right. Neither produces a click.
+// Once calibrated, a stationary hold on the top right requests the system accessibility panel.
+struct Surface {
+    unsigned rotation=0, pending=0, owner=10, count=0, sent=0;
+    bool down=false,blocked=false,gesture=false;
+    Finger start={},last={};
+    uint64_t since=0,activity=0;
+    template<class Sink> bool release(Sink &sink) {
+        if(!down)return true;
+        if(!sink.point(last,false))return false;
+        down=false;++sent;return true;
+    }
+    template<class Sink> bool abort(Sink &sink) {
+        blocked=true;gesture=false;
+        return release(sink);
+    }
+    template<class Sink> bool tick(Sink &sink,uint64_t ms) {
+        if((count || blocked) && ms-activity>=2500) {
+            if(!abort(sink))return false;
+            owner=10;count=0;blocked=false;
+        }
+        return true;
+    }
+    template<class Sink> bool event(Sink &sink,unsigned id,unsigned phase,Finger p,uint64_t ms) {
+        if(id>=10 || phase<1 || phase>3 || (phase!=3 && (p.x>=1600 || p.y>=2560)))return false;
+        const unsigned mask=1u<<id;
+        if(phase==3) {
+            count&=~mask;
+            if(id==owner) {
+                owner=10;
+                if(!release(sink))return false;
+                if(!blocked && gesture && ms-since>=700 && ms-since<2400) {
+                    if(!rotation) {
+                        const unsigned c=corner(start);
+                        if(pending && c==3-pending) { rotation=pending; pending=0; }
+                        else pending=c;
+                    } else if(!sink.accessibility())return false;
+                } else if(!blocked && gesture && rotation && ms-since<700) {
+                    // A short tap in the gesture area is still an ordinary click.
+                    last=x710io::landscape(start,rotation==1);
+                    down=true;
+                    if(!sink.point(last,true) || !release(sink))return false;
+                    ++sent;
+                }
+                gesture=false;
+            }
+            if(!count)blocked=false;
+            return true;
+        }
+        if(phase==1) {
+            activity=ms;
+            if(count || blocked){count|=mask;return abort(sink);}
+            count=mask;owner=id;start=p;since=activity=ms;
+            Finger pos=x710io::landscape(p,rotation==1);
+            gesture=!rotation || (pos.x>=2368 && pos.y<160);
+        }
+        if(blocked || id!=owner)return true;
+        activity=ms;
+        if(gesture && (diff(start.x,p.x)>64 || diff(start.y,p.y)>64))return abort(sink);
+        if(gesture)return true;
+        last=x710io::landscape(p,rotation==1);
+        if(!down && !sink.point(last,false))return false;
+        down=true;
+        if(!sink.point(last,true))return false;
+        ++sent;return true;
+    }
+    template<class Sink> bool batch(Sink &sink,const uint8_t *buf,unsigned bytes,uint64_t ms) {
+        // Validate the entire FIFO first. Preserve a press and a release in the same read.
+        x710io::Frame check={};
+        if(!x710io::decode(check,buf,bytes))return false;
+        if(!buf[0])return tick(sink,ms);
+        for(unsigned i=0;i<bytes;i+=16) {
+            const auto e=buf+i;
+            if(e[0]&3u) {
+                // A reset/error or unexpected status must not leave a pointer down.
+                if(!abort(sink))return false;
+                owner=10;count=0;blocked=false;
+                continue;
+            }
+            const unsigned id=(e[0]>>2)&15, phase=e[0]>>6;
+            const unsigned type=((e[6]>>6)<<2)|(e[7]>>6);
+            if(type && phase!=3){activity=ms;if(!abort(sink))return false;continue;}
+            Finger p={16u*e[1]+e[3]/16,16u*e[2]+(e[3]&15),phase!=3};
+            if(!event(sink,id,phase,p,ms))return false;
+        }
+        return true;
+    }
+};
+// Two report IDs. An absolute pointer and a single fixed physical gesture shortcut.
+// No general key injection interface is provided.
+constexpr uint8_t descriptor[]={
+    5,1,9,2,0xa1,1,0x85,1,9,1,0xa1,0,
+    5,9,0x19,1,0x29,1,0x15,0,0x25,1,0x75,1,0x95,1,0x81,2,
+    0x75,7,0x95,1,0x81,3,
+    5,1,9,0x30,9,0x31,0x15,0,0x26,0xff,0x7f,0x75,16,0x95,2,0x81,2,0xc0,0xc0,
+    5,1,9,6,0xa1,1,0x85,2,5,7,0x19,0xe0,0x29,0xe7,0x15,0,0x25,1,
+    0x75,1,0x95,8,0x81,2,0x75,8,0x95,1,0x81,3,
+    0x19,0,0x29,0x65,0x15,0,0x25,0x65,0x75,8,0x95,6,0x81,0,0xc0
+};
+static inline void pointer(uint8_t (&b)[6],Finger p,bool down) {
+    unsigned x=x710io::normal(p.x,2559),y=x710io::normal(p.y,1599);
+    b[0]=1;b[1]=down?1:0;b[2]=uint8_t(x);b[3]=uint8_t(x>>8);b[4]=uint8_t(y);b[5]=uint8_t(y>>8);
+}
+constexpr uint8_t panelOn[]={2,0x0c,0,0x3e,0,0,0,0,0}; // Left Option + Left Command + F5
+constexpr uint8_t panelOff[]={2,0,0,0,0,0,0,0,0};
+} // namespace x710input

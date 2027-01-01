@@ -109,6 +109,8 @@ def run_suite(gop, old, output):
         assert not run(2,'X710M164',2,0,0)
         assert run(1,build.PAIRED,2,0,1)==live
         assert run(1,build.BOARD,2,0,1)==live
+        assert run(1,build.INPUT,2,0,1)==live
+        assert not run(1,build.INPUT,2,1,0)
         assert not run(1,build.BOARD,2,1,0)
         for opts in [(2,build.PAIRED,2,0),(1,build.PAIRED,2,1),(1,build.PAIRED,1,0),(1,build.PAIRED+'X',2,0)]:
             assert not run(*opts,0)

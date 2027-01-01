@@ -30,6 +30,7 @@ BAND_TAGS = ('X710M163A', 'X710M163B')
 COMBINED = 'X710M164'
 PAIRED = 'X710M165'
 BOARD = 'X710M166'
+INPUT = 'X710M167'
 IO_TAGS = ('X710IOP', 'X710IOI', 'X710IOE')
 KERNEL = 'kernel.macho'
 IMAGE = 'Mu-gts9wifi-M16.1-display-boot.img'
@@ -53,7 +54,8 @@ def pad(data, alignment=8):
     return data + bytes(-len(data) % alignment)
 
 
-def display_service(timing_test=False, bands=False, io_probe=False, paired=False, board=False):
+def display_service(timing_test=False, bands=False, io_probe=False, paired=False, board=False, input_trial=False):
+    check(not input_trial or board, 'input trial requires board profile')
     check(not board or paired, "board inventory needs paired mode")
     check(not paired or (bands and io_probe), 'paired requires combined profile')
     # Data survives boot selection. Only our exact tag may hold the assertion.
@@ -62,7 +64,7 @@ def display_service(timing_test=False, bands=False, io_probe=False, paired=False
     if bands:
         tags = (PAIRED,COMBINED)+IO_TAGS if paired else BAND_TAGS + ((COMBINED,)+IO_TAGS if io_probe else ())
         if board:
-            tags = (BOARD,PAIRED)
+            tags = (BOARD,INPUT) if input_trial else (BOARD,PAIRED)
         match = '|'.join(f'*" build-tag={tag} "*' for tag in tags)
     command = (
         'args=$(/usr/sbin/sysctl -n kern.bootargs) || exit 1\n'
@@ -76,10 +78,10 @@ def display_service(timing_test=False, bands=False, io_probe=False, paired=False
                                 ThrottleInterval=15))
 
 
-def add_service(blob, timing_test=False, bands=False, io_probe=False, paired=False, board=False):
+def add_service(blob, timing_test=False, bands=False, io_probe=False, paired=False, board=False, input_trial=False):
     magic, count, flags, total = struct.unpack_from('<8sIIQ', blob)
     check((magic, count, flags, total) == (b'NGPUADD2', 364, 0, len(blob)), 'addon header')
-    name, body = JOB.encode() + b'\0', display_service(timing_test, bands, io_probe, paired, board)
+    name, body = JOB.encode() + b'\0', display_service(timing_test, bands, io_probe, paired, board, input_trial)
     check(len(name) <= 160 and name not in blob, 'job path')
     compressed = zlib.compress(body, 9)
     record = struct.pack('<IIQQ', len(name), 0o644, len(body), len(compressed))
@@ -87,7 +89,8 @@ def add_service(blob, timing_test=False, bands=False, io_probe=False, paired=Fal
     return struct.pack('<8sIIQ', magic, count + 1, flags, total + len(record)) + blob[24:] + record
 
 
-def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None, paired=False, board=False):
+def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None, paired=False, board=False, input_trial=False):
+    check(not input_trial or board, 'input trial requires board profile')
     check(not board or paired, "board inventory needs paired mode")
     check(not board or touch_id is None, 'board profile forbids active touch tests')
     check(not paired or io_probe, 'paired requires combined profile')
@@ -121,6 +124,8 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
         if board:
             entries[:2] = [('xnu', 'M16.6 - STM and Wi-Fi resource check', BOARD),
                            ('control', 'M16.5 settings - same kernel', PAIRED)]
+            if input_trial:
+                entries[1]=('control','M16.7 TEST - STM finger pointer + accessibility',INPUT)
         else:
             entries += [('observe', 'X710 - inspect touch and PCIe (read only)', IO_TAGS[0]),
                         ('identify', 'X710 - read STM ID and inspect PCIe', IO_TAGS[1])]
@@ -135,7 +140,9 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
         if bands:
             # NativeLegacyDisplay defaults locked to 1. Keep the same software cadence.
             tokens.remove('vsync-fixed=1')
-            if tag in (COMBINED,PAIRED,BOARD):
+            if tag==INPUT:
+                tokens[-2:-2] = ['dpu-scanout=0','xb=1','xi=4']
+            elif tag in (COMBINED,PAIRED,BOARD):
                 tokens[-2:-2] = ['dpu-scanout=0','xb=1','xi=1']
             elif tag in IO_TAGS:
                 tokens[-2:-2] = ['dpu-scanout=0', 'xi='+str(1+IO_TAGS.index(tag))]
@@ -205,8 +212,9 @@ def files(root):
     return {f.relative_to(root).as_posix(): sha(f.read_bytes()) for f in root.rglob('*') if f.is_file()}
 
 
-def bands_kernel(stage, payload, io_probe=False, paired=False, board=False):
+def bands_kernel(stage, payload, io_probe=False, paired=False, board=False, input_trial=False):
     """Require a prepared, sealed kernel with the selected probes and matching Stage 6 metadata."""
+    check(not input_trial or board, 'input trial requires board profile')
     k = (stage / KERNEL).read_bytes()
     sealed = json.loads((stage / 'seal.json').read_text())
     ci = json.loads((stage / 'payload.json').read_text())
@@ -222,6 +230,8 @@ def bands_kernel(stage, payload, io_probe=False, paired=False, board=False):
         check(io_probe and PAIRED.encode() in k and b'[display xs2]' in k and b' gates1 ' in k, 'missing paired write path')
     if board:
         check(paired and BOARD.encode() in k and b' board2 ' in k,'missing board inventory')
+    if input_trial:
+        check(all(x in k for x in (INPUT.encode(),b'[x710 input1]',b'SM-X710 Finger Pointer')), 'missing trial input')
     for key, name in [('data_ramdisk', 'scratch-data.img'), ('trust_cache', KERNEL+'.trustcache'),
                       ('gpu_addon', ADDON)]:
         check(sha((payload/name).read_bytes()) == ci[key+'_sha256'], 'review changed CI payload: '+name)
@@ -231,7 +241,8 @@ def bands_kernel(stage, payload, io_probe=False, paired=False, board=False):
     return k
 
 
-def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, touch_id=None, paired=False, board=False):
+def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, touch_id=None, paired=False, board=False, input_trial=False):
+    check(not input_trial or board, 'input trial requires board profile')
     check(not board or paired, "--board requires --paired")
     check(not board or touch_id is None, 'board profile forbids active touch tests')
     check(not paired or io_probe, '--paired requires --io-stage')
@@ -243,6 +254,8 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
     version = 'M16.3' if bands else ('M16.2' if timing_test else 'M16.1')
     if io_probe:
         version = 'M16.6' if board else ('M16.5' if paired else 'M16.4')
+    if input_trial:
+        version = 'M16.7'
     header, shim, packed, dtb = unpack_boot(boot)
     original = split_chunks(packed)
     dest.mkdir(exist_ok=False, parents=True)
@@ -260,14 +273,14 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
         payload = directory / 'Payloads'
         before = files(root)
         allowed = {'EFI/UniXNU/unixnu.toml', 'EFI/UniXNU/Payloads/'+ADDON}
-        menu = menu_from((directory/'unixnu.toml').read_bytes(), timing_test, bool(bands), io_probe, touch_id, paired, board)
+        menu = menu_from((directory/'unixnu.toml').read_bytes(), timing_test, bool(bands), io_probe, touch_id, paired, board, input_trial)
         if bands:
-            (payload/KERNEL).write_bytes(bands_kernel(bands, payload, io_probe, paired, board))
+            (payload/KERNEL).write_bytes(bands_kernel(bands, payload, io_probe, paired, board, input_trial))
             allowed.add('EFI/UniXNU/Payloads/'+KERNEL)
         (dest/'menu.toml').write_bytes(menu)
         (directory/'unixnu.toml').write_bytes(menu)
         addon = payload / ADDON
-        addon.write_bytes(add_service(addon.read_bytes(), timing_test, bool(bands), io_probe, paired, board))
+        addon.write_bytes(add_service(addon.read_bytes(), timing_test, bool(bands), io_probe, paired, board, input_trial))
         # Replace the scratch FAT entirely. mcopy -o leaves the old compressed
         # addon and stale boot arguments in unallocated clusters.
         for path in root.rglob('*'):
@@ -322,6 +335,8 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
                 default_args=tomllib.loads(menu.decode())['entry'][0]['args'], hardware_tested=False)
     if io_probe:
         info.update(touch_id=touch_id, x710_wifi_firmware_added=False, touch_hid_enabled=False)
+    if input_trial:
+        info.update(input_trial='opt-in',pointer_tested=False,keyboard_tested=False)
     (dest/'manifest.json').write_text(json.dumps(info, indent=2)+'\n')
     print('PASS 256/256', info['version'], info['boot_sha256'], info['boot_bytes'])
 
@@ -337,6 +352,7 @@ if __name__ == '__main__':
     parser.add_argument('--touch-id', type=lambda s:int(s,0), help='previously measured STM ID for the optional event test')
     parser.add_argument('--paired', action='store_true', help='M16.5 A/B for aligned 64-bit framebuffer writes')
     parser.add_argument('--board', action='store_true', help='M16.6 read-only SM-X710 resource check')
+    parser.add_argument('--input-trial',action='store_true',help='M16.7 secondary input test, default M16.6 observer')
     options = parser.parse_args()
     build(options.source, options.tiano, options.dest, options.timing_test,
-          options.io_stage or options.bands, bool(options.io_stage), options.touch_id, options.paired, options.board)
+          options.io_stage or options.bands, bool(options.io_stage), options.touch_id, options.paired, options.board, options.input_trial)
