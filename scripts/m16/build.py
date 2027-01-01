@@ -1,4 +1,4 @@
-"""SM-X710 M16 display-only repack of a verified r10 boot image. No device I/O."""
+"""SM-X710 M16 display and optional board diagnostics repack of a verified r10 boot image. No device I/O."""
 import argparse
 import concurrent.futures
 import gzip
@@ -27,6 +27,7 @@ LABEL = 'org.unixnu.x710.display-awake'
 JOB = 'Library/LaunchDaemons/' + LABEL + '.plist'
 ON, OFF = 'X710M161', 'X710M16B'
 BAND_TAGS = ('X710M163A', 'X710M163B')
+IO_TAGS = ('X710IOP', 'X710IOI', 'X710IOE')
 KERNEL = 'kernel.macho'
 IMAGE = 'Mu-gts9wifi-M16.1-display-boot.img'
 ENV = dict(os.environ, TZ='UTC', SOURCE_DATE_EPOCH='315532800', MTOOLS_SKIP_CHECK='1', LC_ALL='C')
@@ -49,12 +50,12 @@ def pad(data, alignment=8):
     return data + bytes(-len(data) % alignment)
 
 
-def display_service(timing_test=False, bands=False):
+def display_service(timing_test=False, bands=False, io_probe=False):
     # Data survives boot selection. Only our exact tag may hold the assertion.
     # An intentional exit on rollback/control must not cause a launchd retry.
     match = '*" build-tag=X710M162 "*|*" build-tag=X710M162C "*' if timing_test else f'*" build-tag={ON} "*'
     if bands:
-        match = '|'.join(f'*" build-tag={tag} "*' for tag in BAND_TAGS)
+        match = '|'.join(f'*" build-tag={tag} "*' for tag in BAND_TAGS + (IO_TAGS if io_probe else ()))
     command = (
         'args=$(/usr/sbin/sysctl -n kern.bootargs) || exit 1\n'
         'case " $args " in\n'
@@ -67,10 +68,10 @@ def display_service(timing_test=False, bands=False):
                                 ThrottleInterval=15))
 
 
-def add_service(blob, timing_test=False, bands=False):
+def add_service(blob, timing_test=False, bands=False, io_probe=False):
     magic, count, flags, total = struct.unpack_from('<8sIIQ', blob)
     check((magic, count, flags, total) == (b'NGPUADD2', 364, 0, len(blob)), 'addon header')
-    name, body = JOB.encode() + b'\0', display_service(timing_test, bands)
+    name, body = JOB.encode() + b'\0', display_service(timing_test, bands, io_probe)
     check(len(name) <= 160 and name not in blob, 'job path')
     compressed = zlib.compress(body, 9)
     record = struct.pack('<IIQQ', len(name), 0o644, len(body), len(compressed))
@@ -78,7 +79,9 @@ def add_service(blob, timing_test=False, bands=False):
     return struct.pack('<8sIIQ', magic, count + 1, flags, total + len(record)) + blob[24:] + record
 
 
-def menu_from(old, timing_test=False, bands=False):
+def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None):
+    check(not io_probe or bands, 'I/O diagnostics require the M16.3 baseline')
+    check(touch_id is None or (io_probe and 0 < touch_id < 0xffff), 'invalid touch ID')
     check(not (timing_test and bands), 'choose a single display experiment')
     check(sha(old) == R10_MENU, 'source menu')
     before = tomllib.loads(old.decode())
@@ -99,6 +102,11 @@ def menu_from(old, timing_test=False, bands=False):
     if bands:
         entries = [('xnu', 'M16.3 A - live desktop band probes', BAND_TAGS[0]),
                    ('control', 'M16.3 B - one 10s static color grid', BAND_TAGS[1])]
+    if io_probe:
+        entries += [('observe', 'X710 - inspect touch and PCIe (read only)', IO_TAGS[0]),
+                    ('identify', 'X710 - read STM ID and inspect PCIe', IO_TAGS[1])]
+        if touch_id is not None:
+            entries.append(('events', 'X710 - 15s touch counters and PCIe', IO_TAGS[2]))
     for key, title, tag in entries:
         tokens = args[:-2] + ['log-power=1', 'build-tag=' + tag, args[-1]]
         if timing_test:
@@ -108,7 +116,12 @@ def menu_from(old, timing_test=False, bands=False):
         if bands:
             # NativeLegacyDisplay defaults locked to 1. Keep the same software cadence.
             tokens.remove('vsync-fixed=1')
-            tokens[-2:-2] = ['dpu-scanout=0', 'xb=1' if key == 'xnu' else 'xb=2']
+            if tag in IO_TAGS:
+                tokens[-2:-2] = ['dpu-scanout=0', 'xi='+str(1+IO_TAGS.index(tag))]
+                if key == 'events':
+                    tokens.insert(-2, 'ti='+str(touch_id))
+            else:
+                tokens[-2:-2] = ['dpu-scanout=0', 'xb=1' if key == 'xnu' else 'xb=2']
         line = ' '.join(tokens)
         keys = {a.split('=')[0] for a in tokens}
         check(len(line.encode('ascii')) < 1000 and len(tokens) == len(keys), 'argument bounds')
@@ -171,7 +184,7 @@ def files(root):
     return {f.relative_to(root).as_posix(): sha(f.read_bytes()) for f in root.rglob('*') if f.is_file()}
 
 
-def bands_kernel(stage, payload):
+def bands_kernel(stage, payload, io_probe=False):
     """Require the already prepared, sealed M16.3 kernel and matching Stage 6 metadata."""
     k = (stage / KERNEL).read_bytes()
     sealed = json.loads((stage / 'seal.json').read_text())
@@ -182,6 +195,8 @@ def bands_kernel(stage, payload):
     check(struct.unpack_from('<4I', k) == (0xfeedfacf, 0x100000c, 0xc0000002, 12), 'arm64e kernel collection')
     check(all(marker in k for marker in (b'[display xb1]', b'X710M163A', b'X710M163B', b'x710-ram-data')),
           'missing M16.3 kernel probes')
+    if io_probe:
+        check(b'[x710 io1]' in k, 'kernel lacks SM-X710 touch and PCIe diagnostics')
     for key, name in [('data_ramdisk', 'scratch-data.img'), ('trust_cache', KERNEL+'.trustcache'),
                       ('gpu_addon', ADDON)]:
         check(sha((payload/name).read_bytes()) == ci[key+'_sha256'], 'review changed CI payload: '+name)
@@ -191,10 +206,15 @@ def bands_kernel(stage, payload):
     return k
 
 
-def build(source, tiano, dest, timing_test=False, bands=None):
+def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, touch_id=None):
+    check(not io_probe or bands, 'missing prepared I/O build')
+    check(not (timing_test and bands), 'choose a single experiment')
+    check(touch_id is None or (io_probe and 0 < touch_id < 0xffff), 'invalid touch ID')
     boot = source.read_bytes()
     check(sha(boot) == R10 and sha(tiano.read_bytes()) == TIANO, 'input digest')
     version = 'M16.3' if bands else ('M16.2' if timing_test else 'M16.1')
+    if io_probe:
+        version = 'M16-io'
     header, shim, packed, dtb = unpack_boot(boot)
     original = split_chunks(packed)
     dest.mkdir(exist_ok=False, parents=True)
@@ -212,14 +232,14 @@ def build(source, tiano, dest, timing_test=False, bands=None):
         payload = directory / 'Payloads'
         before = files(root)
         allowed = {'EFI/UniXNU/unixnu.toml', 'EFI/UniXNU/Payloads/'+ADDON}
-        menu = menu_from((directory/'unixnu.toml').read_bytes(), timing_test, bool(bands))
+        menu = menu_from((directory/'unixnu.toml').read_bytes(), timing_test, bool(bands), io_probe, touch_id)
         if bands:
-            (payload/KERNEL).write_bytes(bands_kernel(bands, payload))
+            (payload/KERNEL).write_bytes(bands_kernel(bands, payload, io_probe))
             allowed.add('EFI/UniXNU/Payloads/'+KERNEL)
         (dest/'menu.toml').write_bytes(menu)
         (directory/'unixnu.toml').write_bytes(menu)
         addon = payload / ADDON
-        addon.write_bytes(add_service(addon.read_bytes(), timing_test, bool(bands)))
+        addon.write_bytes(add_service(addon.read_bytes(), timing_test, bool(bands), io_probe))
         # Replace the scratch FAT entirely. mcopy -o leaves the old compressed
         # addon and stale boot arguments in unallocated clusters.
         for path in root.rglob('*'):
@@ -257,6 +277,8 @@ def build(source, tiano, dest, timing_test=False, bands=None):
         img = dest / (IMAGE.replace('M16.1-display', 'M16.2-timing-test') if timing_test else IMAGE)
         if bands:
             img = dest / IMAGE.replace('M16.1-display', 'M16.3-bands')
+        if io_probe:
+            img = dest / IMAGE.replace('M16.1-display', 'M16-io-probe')
         img.write_bytes(bytes(h) + pad(stream, 4096))
         h2, s2, p2, d2 = unpack_boot(img.read_bytes())
         check(h2[:8]+h2[12:] == header[:8]+header[12:] and s2[:16]+s2[24:] == shim[:16]+shim[24:]
@@ -270,6 +292,8 @@ def build(source, tiano, dest, timing_test=False, bands=None):
                 fat_sha256=sha(fat.read_bytes()), menu_sha256=sha(menu), payload=files(payload),
                 chunks_verified=COUNT, changed_chunks=sum(a != b for a,b in zip(original,chunks)),
                 default_args=tomllib.loads(menu.decode())['entry'][0]['args'], hardware_tested=False)
+    if io_probe:
+        info.update(touch_id=touch_id, x710_wifi_firmware_added=False, touch_hid_enabled=False)
     (dest/'manifest.json').write_text(json.dumps(info, indent=2)+'\n')
     print('PASS 256/256', info['version'], info['boot_sha256'], info['boot_bytes'])
 
@@ -281,5 +305,8 @@ if __name__ == '__main__':
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument('--bands', type=Path, help='prepared M16.3 kernel stage directory')
     profile.add_argument('--timing-test', action='store_true', help='M16.2 software cadence comparison')
+    profile.add_argument('--io-stage', type=Path, help='prepared M16-io kernel stage directory')
+    parser.add_argument('--touch-id', type=lambda s:int(s,0), help='previously measured STM ID for the optional event test')
     options = parser.parse_args()
-    build(options.source, options.tiano, options.dest, options.timing_test, options.bands)
+    build(options.source, options.tiano, options.dest, options.timing_test,
+          options.io_stage or options.bands, bool(options.io_stage), options.touch_id)

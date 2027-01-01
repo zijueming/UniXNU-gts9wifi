@@ -51,7 +51,8 @@ def verify(dest, source, loader, codec, bands=None):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    assert (info['version'] == 'M16.3') == bool(bands)
+    io_probe = info['version'] == 'M16-io'
+    assert (info['version'] == 'M16.3' or io_probe) == bool(bands)
     changed = {b.ADDON}
     if bands:
         changed.add(b.KERNEL)
@@ -69,15 +70,25 @@ def verify(dest, source, loader, codec, bands=None):
         print('PASS all 364 existing addon entries and modes unchanged, 1 added')
     new = tomllib.loads((extract/'unixnu.toml').read_text())
     assert new['boot'] == {'default':'xnu', 'timeout':3} and not new['kits']['autoload']
-    assert [e['id'] for e in new['entry']] == ['xnu','control','reset','shutdown']
-    for entry in new['entry'][2:]:
+    extra = []
+    if io_probe:
+        extra = ['observe','identify']
+        if info['touch_id'] is not None:
+            assert 0 < info['touch_id'] < 65535
+            extra.append('events')
+        assert b'[x710 io1]' in (payload/b.KERNEL).read_bytes()
+        assert (extract/'unixnu.toml').read_bytes() == (dest/'menu.toml').read_bytes()
+        assert b.sha((dest/'menu.toml').read_bytes()) == info['menu_sha256']
+        assert after[-1][2] == b.display_service(bands=True,io_probe=True)
+    assert [e['id'] for e in new['entry']] == ['xnu','control',*extra,'reset','shutdown']
+    for entry in new['entry'][2+len(extra):]:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2','M16.3')
+    assert info['version'] in ('M16.1','M16.2','M16.3','M16-io')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
     if bands:
-        tags = b.BAND_TAGS
+        tags = b.BAND_TAGS + b.IO_TAGS[:len(extra)]
     for e, tag in zip(new['entry'], tags):
         assert e['type'] == 'xnu' and e['path'] == 'Payloads/kernel.macho' and e['initrd'] == 'Payloads/scratch-data.img'
         expected = old['default_args'].replace('build-tag=X710r10', 'log-power=1 build-tag='+tag)
@@ -86,13 +97,22 @@ def verify(dest, source, loader, codec, bands=None):
             expected = expected.replace(' vsync=120 ', ' ').replace(' build-tag=', ' '+rate+' build-tag=')
             assert rate in e['args'][-80:].split()
         if bands:
-            xb = '1' if e['id'] == 'xnu' else '2'
-            expected = expected.replace(' vsync-fixed=1 ', ' ').replace(' build-tag=', ' dpu-scanout=0 xb='+xb+' build-tag=')
+            option = 'xb=1' if e['id'] == 'xnu' else 'xb=2'
+            if e['id'] in extra:
+                option = 'xi='+str(extra.index(e['id'])+1)
+                if e['id']=='events':
+                    option += ' ti='+str(info['touch_id'])
+            expected = expected.replace(' vsync-fixed=1 ', ' ').replace(' build-tag=', ' dpu-scanout=0 '+option+' build-tag=')
         assert e['args'] == expected
         assert len(e['args'].encode('ascii')) < 1000
     assert 'data-reset' not in str(new) and 'gpu-power=0' not in str(new)
-    print('PASS both desktop entries, different tags, same GPU settings, no reset of Data')
+    print('PASS desktop and selected diagnostics, distinct tags and no reset of Data')
     service_test(after[-1][2], [*lines,old['default_args']], timing_test or bool(bands))
+    if io_probe:
+        active = [e['args'] for e in new['entry'][2:-2]]
+        service_test(after[-1][2], [active[0],active[1],old['default_args']], True)
+        if len(active)==3:
+            service_test(after[-1][2], [active[2],lines[0],old['default_args']], True)
     env = dict(os.environ, LD_PRELOAD=subprocess.check_output(['gcc','-print-file-name=libubsan.so'],text=True).strip())
     for kind, name in [('kernel-parser','kernel.macho'),('adt-window','kernel.macho.adt'),('packed-ramdisk','scratch-data.img')]:
         subprocess.run(['python3', loader/'Test'/('run-test-'+kind+'.py'), payload/name], check=True,env=env)

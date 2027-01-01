@@ -1,0 +1,57 @@
+{
+  "amss20.bin": {
+    "bytes": 5496832,
+    "prefix": "7f 45 4c 46 01 01 01 00",
+    "sha256": "989f652bc5f176634db256dd99690f93df9841adb05f5a2274444a0db53e050b"
+  },
+  "bdwlan.elf": {
+    "bytes": 59900,
+    "prefix": "7f 45 4c 46 01 01 01 61",
+    "sha256": "e912793ab93c764b72a7a60f6d4cc14ddc3d534d66c74d947b87ae2b24b520ca"
+  },
+  "bdwlan.elf1": {
+    "bytes": 59900,
+    "prefix": "7f 45 4c 46 01 01 01 61",
+    "sha256": "d40b3bc366dad6e1b9b0a65c096cfff3ac47df37a6f4ee8745f2c6e146273934"
+  },
+  "bdwlan.elf10": {
+    "bytes": 59900,
+    "prefix": "7f 45 4c 46 01 01 01 61",
+    "sha256": "1f49b3173c2de6fba4605b35b8aafa966dcf37a306861c9f9cce2368dd674748"
+  },
+  "bdwlan.elf2": {
+    "bytes": 59900,
+    "prefix": "7f 45 4c 46 01 01 01 61",
+    "sha256": "d8e43e8956be49a2dcc564abe14b47d8185a8cd87529f9d9f00509bd9b134007"
+  },
+  "bdwlang.elf": {
+    "bytes": 59900,
+    "prefix": "7f 45 4c 46 01 01 01 61",
+    "sha256": "e7f80470b4cd974f742d24d935c9a4547f7ec1b2bc95e189db8238e7d49b86bd"
+  },
+  "bdwlang.elf1": {
+    "bytes": 59900,
+    "prefix": "7f 45 4c 46 01 01 01 61",
+    "sha256": "054854dc2a0290dbc932b74161f6f9538f1f18a29c6ee4a5892f2ecabe0a406b"
+  },
+  "bdwlang.elf10": {
+    "bytes": 59900,
+    "prefix": "7f 45 4c 46 01 01 01 61",
+    "sha256": "e2b86ff8a825c8d5ee5b96ae645d531067643e71e400b2c37175d84c82864cd1"
+  },
+  "bdwlang.elf2": {
+    "bytes": 59900,
+    "prefix": "7f 45 4c 46 01 01 01 61",
+    "sha256": "1e0d55513ea8cf5a93eeaa26e39d2a25bf85d5e3e0ef1e71adb97f88a72ffb4f"
+  },
+  "m3.bin": {
+    "bytes": 266684,
+    "prefix": "7f 45 4c 46 01 01 01 00",
+    "sha256": "f91047ad41dcb92789fbf56b865a14b75ee68be4336a1b7d4f93205bc6bbbcce"
+  },
+  "regdb.bin": {
+    "bytes": 24278,
+    "prefix": "c8 d3 04 00 3e 00 00 41",
+    "sha256": "af5640b31337c36bad1cc2cd48e39132c631abc2c971aea29686caf8b21fcc2f"
+  }
+}

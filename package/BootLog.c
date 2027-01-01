@@ -525,6 +525,7 @@ extern volatile uint32_t native_adreno_ib_log_count __attribute__((weak_import))
 extern unsigned native_legacy_properties_now(char *, unsigned) __attribute__((weak_import));
 extern unsigned native_legacy_clients_dump(char *, unsigned) __attribute__((weak_import));
 extern unsigned native_legacy_swap_timeline(char *, unsigned) __attribute__((weak_import));
+extern unsigned x710_io_report(char *, unsigned) __attribute__((weak_import));
 extern unsigned x710_band_report(unsigned *, char *, unsigned) __attribute__((weak_import));
 extern unsigned native_legacy_prepare_report(char *, unsigned) __attribute__((weak_import));
 extern char native_adreno_metal_rows[48][96] __attribute__((weak_import));
@@ -3226,6 +3227,12 @@ static void writer(void *arg, wait_result_t result) {
         snprintf(row, sizeof row, dobs_fmt, i, v[0], v[1], v[2], v[3]);
         text = put((char *)boot_log_buffer, text, LogSlotBlocks * LogBlock, row, sizeof row);
       }
+    }
+    // One bounded, opt-in I/O record after filtering. No new log group needed.
+    if (&x710_io_report) {
+      char sample[256];
+      if (text + sizeof sample + 1 < LogSlotBlocks * LogBlock && x710_io_report(sample, sizeof sample))
+        text = put((char *)boot_log_buffer, text, LogSlotBlocks * LogBlock, sample, sizeof sample);
     }
     // Append complete records after existing groups, newest first. Never enlarge the slot.
     if (log_display_on && &x710_band_report) {

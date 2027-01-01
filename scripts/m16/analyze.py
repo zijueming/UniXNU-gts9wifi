@@ -100,6 +100,74 @@ def band_report(rows, tag):
     return result
 
 
+IO_TAGS = ('X710IOP','X710IOI','X710IOE')
+TOUCH = ('pending','map-failed','clock-gated','wrong-pinmux','wrong-protocol','timing-missing',
+         'engine-busy','ready-for-id','transfer-failed','invalid-id','id-read','id-mismatch',
+         'capturing','bad-packet','capture-finished','controller-not-restored','desktop-timeout')
+WIFI = ('pending','map-failed','domain-off','clock-gated','pins-inactive','link-down',
+        'config-window-unavailable','no-endpoint','unexpected-endpoint','target-endpoint')
+IO_FIELDS = ('mode touch wifi touch_clock_off wifi_clock_off wifi_domains wifi_pins irq_levels '
+             'geni_protocol device_id pci_dword link_status error batches presses moves releases '
+             'peak_contacts other_events first_raw_quadrant').split()
+
+
+def io_report(rows, tag, args):
+    mode = IO_TAGS.index(tag)+1
+    tokens = args.split()
+    require([s for s in tokens if s.startswith('xi=')] == [f'xi={mode}'], 'I/O menu mode mismatch')
+    require(not {'xb','touch','wifi','bluetooth','swipe','touch-hid'}.intersection(t.split('=')[0] for t in tokens),
+            'conflicting board probe')
+    ids = [s[3:] for s in tokens if s.startswith('ti=')]
+    require((mode != 3 and not ids) or (mode == 3 and len(ids)==1 and ids[0].isdigit()
+                                          and 0<int(ids[0])<65535), 'invalid configured touch ID')
+    last = None
+    count = 0
+    for row in rows:
+        reports = [s for s in row.splitlines() if s.startswith('[x710 io1]')]
+        require(len(reports)<=1, 'duplicate I/O report')
+        if not reports:
+            continue
+        words = reports[0].split()[2:]
+        require(len(words)==len(IO_FIELDS) and all(w.isascii() and w.isdigit() and len(w)<=10 for w in words),
+                'malformed I/O report')
+        r = dict(zip(IO_FIELDS,map(int,words)))
+        require(max(r.values())<=0xffffffff and r['mode']==mode and r['touch']<len(TOUCH) and
+                r['wifi']<len(WIFI) and r['touch_clock_off']<32 and r['wifi_clock_off']<64 and
+                r['wifi_domains']<=3 and r['wifi_pins']<32 and r['irq_levels']<=3 and
+                r['geni_protocol']<=255 and r['link_status']<=65535 and r['device_id']<=65535 and
+                r['peak_contacts']<=10 and r['first_raw_quadrant']<=4 and r['batches']<=1500,
+                'invalid I/O fields')
+        pci = r['pci_dword']
+        valid_vendor = (pci & 65535) not in (0,65535)
+        expected_state = 9 if pci==0x110317cb else 8 if valid_vendor else 7
+        if r['wifi']>=7:
+            require(r['wifi']==expected_state and r['wifi_domains']==3 and r['wifi_clock_off']==0
+                    and r['wifi_pins']&9==9, 'inconsistent Wi-Fi target')
+        else:
+            require(not pci, 'unexpected endpoint read')
+        require(mode>1 or (r['touch']<=7 and not r['device_id']), 'unexpected active touch test')
+        require(mode==3 or not any(r[k] for k in IO_FIELDS[13:]), 'unexpected touch counters')
+        if r['touch'] in (10,12,13,14):
+            require(r['device_id'] not in (0,65535) and r['geni_protocol']==3, 'invalid STM evidence')
+        if r['touch']==10:
+            require(mode==2, 'unexpected chip identification')
+        if r['touch'] in (12,13,14):
+            require(mode==3 and r['device_id']==int(ids[0]), 'unconfirmed touch capture')
+        if last:
+            require(all(r[k]>=last[k] for k in IO_FIELDS[13:]), 'I/O counters went backwards')
+        count+=1
+        last=r
+    result = dict(snapshots=count, touch_hid_verified=False, wifi_online_verified=False)
+    if last:
+        pci=last['pci_dword']
+        last['pci_id'] = f'{pci&65535:04x}:{pci>>16:04x}' if last['wifi'] in (8,9) else None
+        last['touch_status']=TOUCH[last['touch']]
+        last['wifi_status']=WIFI[last['wifi']]
+        last['touch_activity_seen']=bool(last['presses'] or last['moves'] or last['releases'])
+    result['last']=last
+    return result
+
+
 def analyze(data, menu):
     summary, msg, rows = decode(data)
     lines = {m.groups() for row in rows for m in re.finditer(
@@ -131,6 +199,8 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
+    if summary['tag'] in IO_TAGS:
+        summary['io'] = io_report(rows,summary['tag'],choices[0]['args'])
     return summary
 
 

@@ -1,0 +1,123 @@
+"""Exercise the board probe and SHLOG hooks on a Linux host. No device or network access."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+HERE=Path(__file__).resolve().parent
+ROOT=HERE.parents[1]
+PKG=ROOT/'package'
+sys.path.insert(0,str(ROOT/'scripts/m16'))
+import analyze
+import build
+import verify
+from test_bands import capture,extract
+
+
+def require_error(f):
+    try:
+        f()
+    except ValueError:
+        return
+    raise AssertionError('bad input accepted')
+
+
+def exercise(out,tmp):
+    def run(*cmd):
+        return subprocess.check_output(cmd,cwd=tmp,text=True)
+    flags=['-Wall','-Wextra','-Werror','-I',PKG]
+    arch=['-target','arm64e-apple-macos','-ffreestanding','-Os']
+    san=['-O2','-fsanitize=address,undefined','-fno-sanitize-recover=all']
+    run('clang++','-std=c++17',*flags,*arch,'-fno-exceptions','-fno-rtti','-DTARGET_OBJECT',
+        '-c',HERE/'host.cpp','-o','probe.o')
+    run('clang','-std=c11',*flags,*arch,'-c',PKG/'GeniI2c.c','-o','geni-arm.o')
+    obj=(tmp/'probe.o').read_bytes()
+    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io1]',b'X710IOI',b'X710IOP',b'X710IOE'))
+    assert b'__mod_init_func' not in obj
+    print('PASS arm64e Mach-O with mock XNU declarations, real GENI C object')
+    print(run('llvm-size','probe.o','geni-arm.o').strip())
+    boot=(PKG/'BootLog.c').read_text()
+    put=extract(boot,'static size_t put(char *out','// The kernel')
+    append=extract(boot,'    if (&x710_io_report)', '    // Append complete records after existing groups')
+    (tmp/'record.c').write_text('#include <string.h>\n'+put+
+        'extern unsigned x710_io_report(char *,unsigned) __attribute__((weak));\n'
+        'size_t append_snapshot(char *boot_log_buffer,size_t LogBlock){\n'
+        '  const unsigned LogSlotBlocks=1;\n  size_t text=0;\n'+append+'  return text;\n}\n')
+    run('gcc','-std=c11',*flags,*san,'-c',PKG/'GeniI2c.c','-o','geni.o')
+    run('gcc','-std=gnu11',*flags,*san,'-c','record.c','-o','record.o')
+    run('g++','-std=c++17',*flags,*san,'-no-pie',HERE/'host.cpp','geni.o','record.o','-o','host')
+    result=run('./host')
+    print(result.strip().splitlines()[-1])
+    samples=[r for r in result.splitlines() if r.startswith('[x710 io1]')]
+    assert len(samples)==4
+    (out/'simulated.txt').write_text('\n'.join(samples)+'\n')
+    return samples
+
+
+def menus(old,rows,out):
+    def menu(ti=None):
+        return build.menu_from(old,bands=True,io_probe=True,touch_id=ti)
+    for invalid in (-1,0,65535,65536):
+        require_error(lambda:menu(invalid))
+    require_error(lambda:build.menu_from(old,io_probe=True))
+    require_error(lambda:build.menu_from(old,bands=True,touch_id=4))
+    baseline=tomllib.loads(build.menu_from(old,bands=True).decode())
+    default=tomllib.loads(menu().decode())
+    assert default['boot']==baseline['boot'] and default['entry'][:2]==baseline['entry'][:2]
+    assert default['entry'][-2:]==baseline['entry'][-2:]
+    assert [e['id'] for e in default['entry'][2:-2]]==['observe','identify']
+    (out/'menu.toml').write_bytes(menu())
+    upper=tomllib.loads(menu(65534).decode())
+    assert max(len(e.get('args','')) for e in upper['entry'])<1000
+    full=tomllib.loads(menu(0x1234).decode())
+    entries=full['entry'][2:-2]
+    assert [e['id'] for e in entries]==['observe','identify','events']
+    args=[e['args'] for e in entries]
+    for i,line in enumerate(args,1):
+        assert f'xi={i}' in line.split() and line.endswith('log-reserve=1024')
+        assert not any(t.partition('=')[0] in ('wifi','touch','bluetooth','data-reset','xb') for t in line.split())
+    job=build.display_service(bands=True,io_probe=True)
+    verify.service_test(job,[args[0],args[1],'build-tag=X710M161'],True)
+    verify.service_test(job,[args[2],baseline['entry'][0]['args'],'build-tag=X710r10'],True)
+    parsed=[]
+    for entry,text in zip([entries[0],*entries],rows):
+        value=analyze.analyze(capture(entry,text+'\n'),full)['io']
+        assert value['snapshots']==2 and not value['wifi_online_verified'] and not value['touch_hid_verified']
+        parsed.append(value)
+    assert parsed[0]['last']['pci_id']=='17cb:1103' and parsed[0]['last']['touch_status']=='ready-for-id'
+    assert parsed[1]['last']['wifi_status']=='domain-off' and parsed[1]['last']['pci_id'] is None
+    assert parsed[2]['last']['pci_id']=='17cb:1107' and parsed[2]['last']['wifi_status']=='unexpected-endpoint'
+    assert parsed[3]['last']['presses']==2 and parsed[3]['last']['releases']==2 and parsed[3]['last']['peak_contacts']==2
+    require_error(lambda:analyze.io_report([rows[-1]],'X710IOE',args[2].replace('ti=4660','ti=4661')))
+    require_error(lambda:analyze.io_report([rows[0]],'X710IOI',args[1]))
+    require_error(lambda:analyze.io_report([rows[0]+'\n'+rows[0]],'X710IOP',args[0]))
+    require_error(lambda:analyze.io_report([rows[0][:-3]],'X710IOP',args[0]))
+    require_error(lambda:analyze.io_report([rows[0].replace('285415371','0')],'X710IOP',args[0]))
+    assert analyze.io_report([],'X710IOP',args[0])['last'] is None
+    (out/'simulated.json').write_text(json.dumps(dict(simulated=True,runs=parsed),indent=2)+'\n')
+    print('PASS SHLOG001 v5 end-to-end, missing, mixed, malformed and wrong-ID reports')
+    print('PASS default desktop unchanged. Diagnostic argument lengths', [len(e.get('args','')) for e in upper['entry'][:-2]])
+
+
+def run_all(old_menu,out):
+    out.mkdir(exist_ok=True,parents=True)
+    with tempfile.TemporaryDirectory() as temp:
+        rows=exercise(out,Path(temp))
+        menus(old_menu.read_bytes(),rows,out)
+    for name in ['scripts/build-gop-legacy-display-27.py','scripts/m16/build.py','scripts/m16/verify.py']:
+        compile((ROOT/name).read_bytes(),name,'exec')
+    print('Menu SHA-256',hashlib.sha256((out/'menu.toml').read_bytes()).hexdigest())
+
+
+if __name__=='__main__':
+    if not __debug__:
+        raise RuntimeError('assertions required')
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('old_menu',type=Path)
+    parser.add_argument('out',type=Path)
+    opt=parser.parse_args()
+    run_all(opt.old_menu,opt.out)

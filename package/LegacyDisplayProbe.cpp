@@ -16,6 +16,7 @@
 #include <machine/machine_routines.h>
 #include "LidClamshell.h"
 extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" void x710_io_start(void);
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp") __attribute__((weak_import));
@@ -727,6 +728,9 @@ void native_legacy_display_late_probe(void) {
     sheng_dpu_probe();
     if (sheng_display_standby_probe) sheng_display_standby_probe();
     native_hid_input_probe();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    x710_io_start(); // Independent of both donor probes. Explicit xi + board tag only.
+#endif
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,
