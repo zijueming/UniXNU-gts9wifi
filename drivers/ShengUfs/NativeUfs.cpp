@@ -3130,6 +3130,11 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
                            vtPages = 0, vtWiredKiB = 0;
 #endif
   const uint32_t kind = __atomic_load_n (&gStoreMaxKind, __ATOMIC_RELAXED);
+  const unsigned long long wbState = count (native_ufs_wb_report[0]);
+  const unsigned wbFeatures = static_cast<unsigned> (count (native_ufs_wb_report[1]));
+  const unsigned long long wbFlagsBefore = count (native_ufs_wb_report[6]);
+  const unsigned long long wbFlagsAfter = count (native_ufs_wb_report[7]);
+  const unsigned wbError = static_cast<unsigned> (count (native_ufs_wb_report[9]));
   uint64_t spins = 0, spinTicks = 0, oldest = 0;
   unsigned oldSlot = 0;
   for (unsigned slot = 0; slot < kSlots; ++slot) { spins += gSlotSpin[slot].pauses; spinTicks += gSlotSpin[slot].ticks; }
@@ -3140,7 +3145,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
   }
   snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
             "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
-            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x",
+             "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x wb=%llu/%x/%llx/%llx/%x",
             count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
             __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
             static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
@@ -3154,7 +3159,9 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
             gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed),
             __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
             __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
-            __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED));
+             __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED), wbState,
+             static_cast<unsigned> (wbFeatures), wbFlagsBefore, wbFlagsAfter,
+             static_cast<unsigned> (wbError));
 }
 
 void NativeUfsBlock::free ()

@@ -83,7 +83,6 @@ title = "macOS 27.3 Desktop (SM-X710)"
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 panic_screen = false
 kernel_args = [
-  "-v",
   "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
@@ -91,6 +90,7 @@ kernel_args = [
   "native-source-storage=1",
   "native-ufs-root=1",
   "data-persist=2",
+  "vc-text=0",
   "apfs-boot-shim=1",
   "offline-mobile-graphics-load=1",
   "offline-mobile-graphics-client=1",
@@ -107,27 +107,34 @@ kernel_args = [
   "aks-data-identity=1",
   "aks-keybag=1",
   "log=1",
+  "log-display=1",
+  "log-sys=1",
+  "log-gpu=1",
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
-  "cpufreq=4",
+  "cpufreq=0",
   "no-lc=1",
   "vsync=120",
   "vsync-fixed=1",
   "usb=0",
+  "native-ufs-wb=0",
   "gpu-power=9",
   "gpu-metal=1",
   "fb-gpu=1",
+  "fb-half=2",
   "fb-bgra=1",
-  "gpu-dcvs=1",
+  "gpu-dcvs=0",
   "gpu-addon=1",
   "timebase-hz=24000000",
   "ca-triple-buffer=1",
   "vm_compression_limit=163840",
+  "vm_compressor=2",
   "ci-mps=0",
   "platform-sleep=0",
   "uefi-watchdog=0",
-  "board-clock=1",
+  "board-clock=0",
+  "sheng-video=0",
   "ethernet=1",
 ]
 text_fixups = [
@@ -141,7 +148,7 @@ text_fixups = [
 title = "Initialize macOS Data and boot"
 confirm = "Initialize 56 GiB macOS Data on unixnu from installation seed?"
 confirm_titles = ["Initialize Data and boot"]
-confirm_args = ["data-reset=1 aks-data-identity=2"]
+confirm_args = ["data-reset=1"]
 
 [payload.runtime]
 tool = "scripts/build-boot-runtime.py"
@@ -169,7 +176,7 @@ owned_memory_outside_reserved = ["0xd0000000:0x70000"]
 [adt.product.string]
 model = "J120AP"
 product-soc-name = "Snapdragon 8 Gen 2 for Galaxy"
-artwork-display-gamut = "P3"
+artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1

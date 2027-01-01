@@ -511,7 +511,20 @@
                  // Backend present() published armed keys; release preparing reservations now.
                  mlReleaseReservations();
                  {
-@@ -5468,7 +5429,8 @@
+@@ -5462,13 +5423,20 @@
+     // still read 3 an hour and a half after boot). Stopped before the pause, the kernel also cancels the timer.
+     void handOffConsole() {
+         if(consoleReleased)return;
++        // Keep the GOP scanout alive while frames use the CPU-copy path.
++        // A validation callback can run before any real scanout flip.
++        // Stop the boot progress indicator once, even when direct scanout is
++        // not selected yet, so its pixel cannot remain over the desktop.
++        static bool progressStopped=false;
++        if(!progressStopped){progressStopped=true;vc_progress_set(FALSE,0);}
++        if(native_legacy_direct[0]==0)return;
+         consoleReleased=true;
+-        vc_progress_set(FALSE,0);
+         PE_initialize_console(nullptr,kPEDisableScreen);
      }
  #endif
      bool mlBuildSwapPlan(const OriginalLegacySwapRequest *request,bool useCurrentState,
@@ -521,7 +534,7 @@
          auto bytes=reinterpret_cast<const unsigned char *>(request);
          auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
          firstSurface=nullptr;reason=1;bool accepted=false;
-@@ -5482,6 +5444,8 @@
+@@ -5482,6 +5450,8 @@
              const uint32_t updated=word(kRequestMasks);
              const uint32_t completed=word(kRequestMasks+4);
              const uint32_t background=word(kRequestMasks+8);
@@ -530,7 +543,7 @@
              if(native_legacy_multi_layer_state(updated,completed,background)) {
                  reason=3;
                  bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
-@@ -5530,6 +5494,8 @@
+@@ -5530,6 +5500,8 @@
                          }
                          if(!firstSurface)firstSurface=surf;
                          if(!surf->metaCast("IOSurface")){reason=2;layersOk=false;break;}
@@ -539,7 +552,7 @@
                          // Disassembly-proven IOMFBSwapIORequest per-layer fields (identical offsets on iOS 27 & macOS 26):
                          // +0x268+l*4: rotation[l] (0=normal, 1..7=rot/flip); DPU9 has no rotator and advertises IOMFBDisableFlip.
                          // +0x214+l*4: uiEdgeMode[l] (0=unset, 1=kern_SwapSetLayer default, >1=non-default UI edge blend mode).
-@@ -5538,6 +5504,7 @@
+@@ -5538,6 +5510,7 @@
                          // Note: +0x229+l is SwapSetLayer flags&0x200, unconditionally set by QuartzCore on layers 0 & 2 (do NOT reject).
                          if(word(0x268u+l*4u)!=0u || word(0x214u+l*4u)>1u ||
                             (word(0x258u+l*4u)&0x7fffffffu)!=0u || (bytes[0x22du+l*9u+8u]&1u)!=0u) {
@@ -547,7 +560,7 @@
                              reason=3;layersOk=false;break;
                          }
                          uint32_t srect[4]={},drect[4]={};
-@@ -5547,12 +5514,13 @@
+@@ -5547,12 +5520,13 @@
                             !native_legacy_rect_in_bounds(drect,width,height) ||
                             drect[2]>srect[2]*4u || srect[2]>drect[2]*4u ||
                             drect[3]>srect[3]*4u || srect[3]>drect[3]*4u) {
@@ -562,7 +575,7 @@
                          const uint64_t stride=nativeSurfaceStride(surf),alloc=native_legacy_surface_allocation(surf);
                          if(!native_legacy_rect_in_bounds(srect,surfW,surfH) || !memory || !memory->metaCast("IOMemoryDescriptor")) {
                              reason=4;layersOk=false;
-@@ -5562,6 +5530,7 @@
+@@ -5562,6 +5536,7 @@
                          if(native_dpu::isVideoFormat(format)) {
                              native_dpu::VideoInfo vid={};
                              if(!ml->yuvEnabled || !nativeReadSurfaceVideo(surf,format,geom,vid)) {
@@ -570,7 +583,7 @@
                                  reason=4;layersOk=false;
                                  if(recordRejects) {
                                      countFormat(3);native_legacy_formats[4]=format;
-@@ -5680,7 +5649,7 @@
+@@ -5680,7 +5655,7 @@
                                  routeOk=ops->canScanout(ops->context,dry,native_dpu::kMaxLayers);
                              }
                              if(routeOk){reason=0;accepted=true;}
@@ -589,7 +602,7 @@
          if(accepted) {
              const bool hasBlankIntent=(reason==5 || reason==0);
              const bool wantBlank=(reason==5 && (plan.background & 0x00ffffffu)==0u);
-@@ -5771,6 +5741,7 @@
+@@ -5771,6 +5747,7 @@
          } else {
              removeValidated(request);
          }
@@ -600,13 +613,3 @@
 
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -5462,6 +5462,9 @@ public:
-     // still read 3 an hour and a half after boot). Stopped before the pause, the kernel also cancels the timer.
-     void handOffConsole() {
-         if(consoleReleased)return;
-+        // Keep the GOP scanout alive while frames use the CPU-copy path.
-+        // A validation callback can run before any real scanout flip.
-+        if(native_legacy_direct[0]==0)return;
-         consoleReleased=true;
-         vc_progress_set(FALSE,0);
-         PE_initialize_console(nullptr,kPEDisableScreen);
