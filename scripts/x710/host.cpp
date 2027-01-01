@@ -68,7 +68,16 @@ IODeviceMemory *IODeviceMemory::withRange(uint64_t a,unsigned n) {
 int kernel_thread_start(void (*f)(void *,int),void *arg,thread_t *t){++threadCount;f(arg,0);*t=&mem;return 0;}
 void thread_deallocate(thread_t t){assert(t==&mem);}
 void IODelay(unsigned us){clockTicks+=us;}
-void IOSleep(unsigned ms){clockTicks+=1000*ms;}
+static bool simulateHandoff;
+void IOSleep(unsigned ms) {
+    clockTicks+=1000*ms;
+    if(simulateHandoff && ms==500) {
+        assert(latest.gateStage==1 && latest.early.valid && !latest.late.valid);
+        native_legacy_transfer_calls=200;
+        gccRegs[0x52008/4]|=1u<<21;
+        gccRegs[0x23280/4]=0;
+    }
+}
 uint64_t mach_absolute_time(){return uint64_t(clockTicks)*1000;}
 void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns){*ns=t;}
 bool PE_parse_boot_argn(const char *name,void *dst,unsigned n) {
@@ -138,7 +147,7 @@ static int prepareModel(GeniI2c *g,const GeniIo *io,uint8_t address,uint32_t *co
 }
 static void reset(unsigned mode=1) {
     assert(!maps);
-    started=0;latest={};failAt=0;conflict=nullptr;
+    simulateHandoff=false;started=0;latest={};failAt=0;conflict=nullptr;
     memset(opens,0,sizeof opens);memset(pins,0,sizeof pins);memset(se,0,sizeof se);
     memset(root,0,sizeof root);memset(gccRegs,0,sizeof gccRegs);
     cmd=words=status=offset=reads=threadCount=clockTicks=prepares=0;
@@ -160,12 +169,14 @@ static void run(unsigned t,unsigned w,bool print=false) {
     memcpy(oldRoot,root,sizeof root);memcpy(oldSe,se,sizeof se);
     x710_io_start();x710_io_start();
     assert(!maps && threadCount==1 && !memcmp(oldRoot,root,sizeof root));
-    if(!prepares)assert(!clockTicks || t==TNoDesktop);
+    if(!prepares)assert(!clockTicks || t==TNoDesktop || latest.gateStage);
     assert(latest.t==t && latest.w==w);
     if(!prepares)assert(!memcmp(oldSe,se,sizeof se));
     else assert(se[GENI_TX_PACK0/4]==123 && se[GENI_SE_IRQ_EN/4]==7 && se[GENI_M_IRQ_EN/4]==121);
     char line[256];
     assert(!x710_io_report(line,3) && x710_io_report(line,sizeof line)==strlen(line));
+    const unsigned len=unsigned(strlen(line));
+    assert(!x710_io_report(line,len) && x710_io_report(line,len+1)==len);
     char text[512]={};
     assert(append_snapshot(text,200)==0 && !text[0]);
     assert(append_snapshot(text,sizeof text)==strlen(line)+1);
@@ -176,6 +187,23 @@ int main() {
     reset(0);x710_io_start();assert(!started);
     reset();buildTag="X710M163A";x710_io_start();assert(!started);
     reset(3);ti=0;x710_io_start();assert(!started);
+    reset();buildTag="X710M165";conflict="xb";
+    gccRegs[0x23280/4]=gccRegs[0x184e4/4]=offBit;
+    gccRegs[0x6b004/4]=0;
+    gccRegs[0x52008/4]=(7u<<18)|0x29;
+    simulateHandoff=true;
+    run(TClock,WPower,true);assert(!prepares && !opens[2] && !opens[3] && !opens[4]);
+    assert(clockTicks==500000 && latest.gateStage==2 && latest.early.touchVotes==13);
+    assert(latest.early.tOff==18 && latest.late.tOff==16 && latest.late.touchVotes==15);
+    assert(latest.late.wifiVotes==41 && latest.late.mux==17 && latest.late.domains==2);
+    reset();buildTag="X710M165";conflict="xb";gccRegs[0x52008/4]=0xffffffffu;
+    run(TReady,WTarget);
+    assert(!prepares && latest.gateStage==3 && clockTicks==75000000 && !latest.early.valid && !latest.late.valid);
+    assert(opens[2]==1 && opens[3]==1 && opens[4]==1);
+    reset();buildTag="X710M165";conflict="xb";gccRegs[0x184e4/4]=0xffffffffu;
+    native_legacy_transfer_calls=200;
+    run(TClock,WTarget);assert(!opens[4] && latest.gateStage==2 && !latest.early.valid && !latest.late.valid);
+    reset(2);buildTag="X710M165";conflict="xb";x710_io_start();assert(!started);
     reset();buildTag="X710M164";conflict="xb";
     gccRegs[0x1e754/4]=offBit;
     for(unsigned i=0;i<4;++i)pins[(76+i)*0x400]=(i+1)*4;

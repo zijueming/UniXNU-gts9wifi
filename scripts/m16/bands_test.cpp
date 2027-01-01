@@ -74,7 +74,9 @@ int main(int argc,char **argv) {
     modeArg=unsigned(atoi(argv[1]));tag=argv[2];
     halfArg=unsigned(atoi(argv[3]));dpuArg=unsigned(atoi(argv[4]));
     assert(mode()==unsigned(atoi(argv[5])));
-    if(!strcmp(tag,"X710M164") && mode()) {
+    const bool wide=!strcmp(tag,"X710M165") && mode();
+    assert(wideTest()==wide);
+    if((!strcmp(tag,"X710M164") && mode()) || wide) {
         assert(combined());
         assert(decide(true,true,false,false)==Copy);
         assert(decide(true,false,false,false)==Retry);
@@ -83,7 +85,9 @@ int main(int argc,char **argv) {
         assert(decide(true,false,true,true)==Skip);
         assert(decide(false,false,false,false)==Skip);
         char line[96]={};
-        assert(x710_sync_report(line,sizeof line) && !strcmp(line,"[display xs1] 1 1 1 1 1"));
+        assert(!x710_sync_report(line,4));
+        assert(x710_sync_report(line,sizeof line));
+        assert(!strcmp(line,wide?"[display xs2] 1 1 1 1 1 0 0":"[display xs1] 1 1 1 1 1"));
     } else assert(!combined());
     constexpr uint64_t black=0x3c00000000000000ULL,red=black|0x3c00,green=black|0x3c000000;
     const unsigned ss=Width+8,ds=Width+16;
@@ -137,6 +141,36 @@ int main(int argc,char **argv) {
         assert(!probe.rec.grid[1].end && !probe.rec.grid[2].end && !probe.rec.mismatch);
         for(unsigned i=0;i<Width*Height;++i)assert(dst[i]==0xffff0000);
         dump(7);
+        if(wide) {
+            assert(wideFrames==7 && fallbackFrames==0 && probe.paired);
+            // Each channel exercises every 16-bit pattern in the active area.
+            for(unsigned i=0;i<Width*Height;++i) {
+                a[i]=uint16_t(i)|(uint64_t(uint16_t(i*179+3))<<16)|
+                     (uint64_t(uint16_t(i*433+7))<<32)|(uint64_t(uint16_t(~i))<<48);
+            }
+            std::vector<uint32_t> ref(Width*Height);
+            assert(convertHalfRows(ref.data(),ref.size()*4,Width*4,a.data(),one.length,Width*8,Width,Height,nullptr));
+            auto compare=[&](unsigned offset,unsigned pitch,bool paired) {
+                const unsigned n=offset+(Height-1)*pitch+Width;
+                assert(n<dst.size());
+                std::fill(dst.begin(),dst.end(),0xdeadbeef);
+                Mapping target={dst.data()+offset,(n-offset)*4ULL};
+                const auto before=head;
+                submit(&target,&one,{pitch*4},Width*8,Width,Height,&one);
+                assert(head==before+1 && probe.paired==paired && !probe.rec.mismatch);
+                for(unsigned i=0;i<dst.size();++i) {
+                    const unsigned x=(i-offset)%pitch,y=(i-offset)/pitch;
+                    const uint32_t expected=i>=offset && x<Width && y<Height?ref[y*Width+x]:0xdeadbeef;
+                    assert(dst[i]==expected);
+                }
+            };
+            compare(2,Width,true);
+            compare(2,Width+8,true);
+            compare(1,Width,false);
+            compare(2,Width+1,false);
+            char line[96]={};
+            assert(x710_sync_report(line,sizeof line) && !strcmp(line,"[display xs2] 1 1 1 1 1 9 2"));
+        }
         return 0;
     }
     for(unsigned i=1;i<12;++i)send(i&1?two:one);

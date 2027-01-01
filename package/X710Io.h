@@ -58,10 +58,17 @@ static inline Finger landscape(Finger p,bool clockwise) {
 static inline unsigned normal(unsigned v,unsigned maximum) {
     return (v*32767u+maximum/2)/maximum;
 }
+// Masks use the same bit ordering as tOff and wOff. No register addresses
+// or unrelated AP clock votes leave the board worker.
+struct GateSample {
+    unsigned touchVotes,wifiVotes,mux,tOff,wOff,domains,pins,valid;
+};
 struct Report {
     unsigned mode,t,w,tOff,wOff,gdsc,pins,irq,protocol,devId,pcie,link,reason;
     unsigned batches,presses,moves,releases,peak,other,quadrant;
     unsigned btSample,btClockOff,btMux;
+    unsigned gateStage;
+    GateSample early,late;
     void update(const Frame &f) {
         ++batches;
         presses=f.presses;moves=f.moves;releases=f.releases;peak=f.peak;other=f.other;

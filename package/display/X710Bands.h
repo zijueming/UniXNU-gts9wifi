@@ -63,7 +63,24 @@ static unsigned slot(const void *ptr) {
     for(unsigned i=0;i<4;++i)if(!seen[i] || seen[i]==ptr){seen[i]=ptr;return i+1;}
     return 0;
 }
-static unsigned cachedMode;
+// SM-X710 has a little-endian BGRA framebuffer. Like the native BGRA
+// copy path, issue aligned 64-bit stores only on a compatible mapping.
+// All callers use even endpoints. Sampled pixels are converted once.
+using StorePair=uint64_t __attribute__((__may_alias__));
+static inline uint64_t pack(uint32_t lo,uint32_t hi) {
+    return uint64_t(lo)|(uint64_t(hi)<<32);
+}
+static inline void pairs(const uint64_t *in,volatile uint32_t *out,
+                         unsigned begin,unsigned end,const uint8_t *table) {
+    auto target=reinterpret_cast<volatile StorePair *>(out);
+    for(unsigned x=begin;x<end;x+=2) {
+        const uint32_t a=pixel(in[x],table),b=pixel(in[x+1],table);
+        target[x/2]=pack(a,b);
+    }
+}
+static_assert(Width%2==0 && column(0)%2==0 && column(1)%2==0 &&
+              column(2)%2==0 && column(3)%2==0 && column(3)+1<Width,"paired row bounds");
+static unsigned cachedMode,wideFrames,fallbackFrames;
 static unsigned mode() {
     auto &cached=cachedMode;
     unsigned m=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
@@ -79,16 +96,19 @@ static unsigned mode() {
         m=3;
         if(half==2 && dpu==0 && ((xb==1 && !strcmp(tag,"X710M163A")) ||
                                 (xb==2 && !strcmp(tag,"X710M163B"))))m=xb;
-        if(half==2 && dpu==0 && xb==1 && !strcmp(tag,"X710M164")) {
+        if(half==2 && dpu==0 && xb==1 && (!strcmp(tag,"X710M164") || !strcmp(tag,"X710M165"))) {
             unsigned xi=0;
-            if(PE_parse_boot_argn("xi",&xi,sizeof xi) && xi==1)m=4;
+            if(PE_parse_boot_argn("xi",&xi,sizeof xi) && xi==1)m=!strcmp(tag,"X710M165")?5:4;
         }
         __atomic_store_n(&cached,m,__ATOMIC_RELEASE);
     }
-    return m==4?1:(m<=2?m:0);
+    return (m==4 || m==5)?1:(m<=2?m:0);
 }
 static inline bool combined() {
-    return mode()==1 && __atomic_load_n(&cachedMode,__ATOMIC_ACQUIRE)==4;
+    return mode()==1 && __atomic_load_n(&cachedMode,__ATOMIC_ACQUIRE)>=4;
+}
+static inline bool wideTest() {
+    return __atomic_load_n(&cachedMode,__ATOMIC_ACQUIRE)==5;
 }
 enum Decision {Copy,Retry,Skip};
 static unsigned readyNow,readyLate,noFence,timedOut,deferred;
@@ -111,6 +131,7 @@ struct Probe {
     Record rec;
     Grid grids[3];
     unsigned wanted[Samples],index;
+    bool paired;
     Phase begin(unsigned m,uint64_t now,const void *surface,volatile void *dst,uint64_t dl,uint64_t ds,
                 const void *src,uint64_t sl,uint64_t ss,unsigned width,unsigned height) {
         if(m!=1 && m!=2)return Off;
@@ -132,6 +153,7 @@ struct Probe {
             } else if(now>=then && now-then<10000000)phase=Hold;
         }
         rec={};
+        paired=phase==Live && wideTest() && !((uintptr_t(dst)|ds)&7u);
         rec.phase=phase;rec.time=now;rec.slot=slot(surface);
         rec.srcRow=unsigned(ss);rec.dstRow=unsigned(ds);
         for(auto &g:grids)g={};
@@ -143,10 +165,14 @@ struct Probe {
     void copyRow(unsigned y,const uint64_t *in,volatile uint32_t *out,const uint8_t *table) {
         unsigned s=0,c=0,x=0;
         for(unsigned i=0;i<4;++i) {
-            for(;x<column(i);++x)out[x]=pixel(in[x],table);
+            if(paired){pairs(in,out,x,column(i),table);x=column(i);}
+            else for(;x<column(i);++x)out[x]=pixel(in[x],table);
             const uint64_t p=in[x];
             const uint32_t v=pixel(p,table);
-            out[x++]=v;
+            if(paired) {
+                reinterpret_cast<volatile StorePair *>(out)[x/2]=pack(v,pixel(in[x+1],table));
+                x+=2;
+            } else out[x++]=v;
             wanted[index++]=v;
             bool dark=true,bad=false;
             for(unsigned k=0;k<3;++k) {
@@ -158,7 +184,8 @@ struct Probe {
             if(dark && !bad)s|=1u<<i;
             if(darkRGB(v))c|=1u<<i;
         }
-        for(;x<Width;++x)out[x]=pixel(in[x],table);
+        if(paired)pairs(in,out,x,Width,table);
+        else for(;x<Width;++x)out[x]=pixel(in[x],table);
         grids[0].add(y,s);grids[1].add(y,c);
     }
     void paint(volatile void *dst,uint64_t stride) {
@@ -194,6 +221,7 @@ struct Probe {
     }
     void finish(uint64_t written,uint64_t done) {
         if(rec.phase==Live && index!=Samples){fail();return;}
+        if(wideTest())__atomic_fetch_add(paired?&wideFrames:&fallbackFrames,1u,__ATOMIC_RELAXED);
         if(warmup<12)++warmup;
         rec.writeUs=rec.phase==Hold?0:unsigned(written-rec.time);
         rec.readUs=unsigned(done-written);
@@ -212,6 +240,14 @@ static Probe probe;
 extern "C" unsigned x710_sync_report(char *out,unsigned cap) {
     using namespace x710;
     if(!combined())return 0;
+    if(wideTest()) {
+        const int n=snprintf(out,cap,"[display xs2] %u %u %u %u %u %u %u",
+            __atomic_load_n(&readyNow,__ATOMIC_RELAXED),__atomic_load_n(&deferred,__ATOMIC_RELAXED),
+            __atomic_load_n(&readyLate,__ATOMIC_RELAXED),__atomic_load_n(&timedOut,__ATOMIC_RELAXED),
+            __atomic_load_n(&noFence,__ATOMIC_RELAXED),__atomic_load_n(&wideFrames,__ATOMIC_RELAXED),
+            __atomic_load_n(&fallbackFrames,__ATOMIC_RELAXED));
+        return n>0 && unsigned(n)<cap?unsigned(n):0;
+    }
     const int n=snprintf(out,cap,"[display xs1] %u %u %u %u %u",
         __atomic_load_n(&readyNow,__ATOMIC_RELAXED),__atomic_load_n(&deferred,__ATOMIC_RELAXED),
         __atomic_load_n(&readyLate,__ATOMIC_RELAXED),__atomic_load_n(&timedOut,__ATOMIC_RELAXED),

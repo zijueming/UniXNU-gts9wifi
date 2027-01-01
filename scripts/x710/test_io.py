@@ -36,7 +36,7 @@ def exercise(out,tmp):
         '-c',HERE/'host.cpp','-o','probe.o')
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'GeniI2c.c','-o','geni-arm.o')
     obj=(tmp/'probe.o').read_bytes()
-    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE'))
+    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 '))
     assert b'__mod_init_func' not in obj
     print('PASS arm64e Mach-O with mock XNU declarations, real GENI C object')
     print(run('llvm-size','probe.o','geni-arm.o').strip())
@@ -53,12 +53,12 @@ def exercise(out,tmp):
     result=run('./host')
     print(result.strip().splitlines()[-1])
     samples=[r for r in result.splitlines() if r.startswith('[x710 io2]')]
-    assert len(samples)==4
+    assert len(samples)==5 and " gates1 " in samples[0]
     (out/'simulated.txt').write_text('\n'.join(samples)+'\n')
-    return samples
+    return samples[1:],samples[0]
 
 
-def menus(old,rows,out):
+def menus(old,rows,observed,out):
     def menu(ti=None):
         return build.menu_from(old,bands=True,io_probe=True,touch_id=ti)
     for invalid in (-1,0,65535,65536):
@@ -78,6 +78,38 @@ def menus(old,rows,out):
     assert default['entry'][-2:]==baseline['entry'][-2:]
     assert [e['id'] for e in default['entry'][2:-2]]==['observe','identify']
     (out/'menu.toml').write_bytes(menu())
+    require_error(lambda:build.menu_from(old,bands=True,paired=True))
+    paired=build.menu_from(old,bands=True,io_probe=True,paired=True)
+    (out/'paired.toml').write_bytes(paired)
+    profile=tomllib.loads(paired.decode())
+    primary,control=profile['entry'][:2]
+    assert primary['args']==combined['args'].replace('X710M164','X710M165') and len(primary['args'])==995
+    assert control['args']==combined['args'] and profile['entry'][2:]==default['entry'][2:]
+    assert profile['boot']==default['boot'] and primary['id']=='xnu' and control['id']=='control'
+    verify.service_test(build.display_service(bands=True,io_probe=True,paired=True),
+                        [primary['args'],control['args'],default['entry'][1]['args']],True)
+    def replay(line):
+        return analyze.analyze(capture(primary,rows[0]+'\n'+line+'\n'),profile)
+    trial=replay('[display xs2] 10 4 3 1 0 12 1')
+    assert trial['io']==data['io'] and not trial['bands']['has_samples']
+    assert trial['display_sync']==dict(data['display_sync'],paired_frames=12,fallback_frames=1)
+    assert replay('')['display_sync'] is None
+    gates=analyze.analyze(capture(primary,observed+'\n'),profile)['io']['last']['gates']
+    assert gates['stage']=='transfer-threshold' and gates['early']['touch_votes']==13
+    assert gates['late']['touch_votes']==15 and gates['late']['wifi_votes']==41
+    assert gates['early']['touch_clock_off']==18 and gates['late']['touch_clock_off']==16
+    assert gates['late']['wifi_domains']==2 and gates['late']['mux_44_45']==[1,1]
+    require_error(lambda:analyze.io_report([observed],build.COMBINED,control['args']))
+    require_error(lambda:analyze.io_report([observed+' 0'],build.PAIRED,primary['args']))
+    require_error(lambda:analyze.io_report([observed.replace('gates1 2','gates1 1')],build.PAIRED,primary['args']))
+    require_error(lambda:analyze.io_report([observed.replace('gates1 2 1 13','gates1 2 1 32')],build.PAIRED,primary['args']))
+    assert analyze.gate_report('3'+' 0'*16)==dict(stage='timeout',early=None,late=None)
+    print('PASS two read-only gate samples, transfer threshold, timeout, invalid read and tag guard')
+    for bad in ('[display xs1] 10 4 3 1 0','[display xs2] 10 4 3 1 0 12',
+                '[display xs2] 10 4 3 1 0 12 4294967296','[display xs2] 10 4 3 1 0 -1 0'):
+        require_error(lambda:replay(bad))
+    assert analyze.analyze(capture(control,rows[0]+'\n[display xs1] 10 4 3 1 0\n'),profile)['menu_id']=='control'
+    print('PASS M16.5 paired profile, M16.4 control and I/O compatibility')
     upper=tomllib.loads(menu(65534).decode())
     assert max(len(e.get('args','')) for e in upper['entry'])<1000
     full=tomllib.loads(menu(0x1234).decode())
@@ -113,8 +145,8 @@ def menus(old,rows,out):
 def run_all(old_menu,out):
     out.mkdir(exist_ok=True,parents=True)
     with tempfile.TemporaryDirectory() as temp:
-        rows=exercise(out,Path(temp))
-        menus(old_menu.read_bytes(),rows,out)
+        rows,observed=exercise(out,Path(temp))
+        menus(old_menu.read_bytes(),rows,observed,out)
     for name in ['scripts/build-gop-legacy-display-27.py','scripts/m16/build.py','scripts/m16/verify.py']:
         compile((ROOT/name).read_bytes(),name,'exec')
     print('Menu SHA-256',hashlib.sha256((out/'menu.toml').read_bytes()).hexdigest())

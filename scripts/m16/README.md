@@ -129,3 +129,45 @@ given as [first, exclusive end) in framebuffer coordinates. A dark desktop
 can legitimately produce runs. Sparse sampling can miss transient changes.
 A correct GOP readback cannot prove that scanout or the panel was correct.
 Compare the A and B captures with an independent observation of the panel.
+
+## M16.5 paired write experiment
+
+Build a fresh matching Stage 6 kernel. Request `paired=True` together with
+`bands=True, io_probe=True` in `menu_from`, and pass `--paired` with
+`--io-stage` to build.py. Keep firmware and the GPU addon matched to the
+reviewed kernel. The default profiles and the M16.4 menu remain unchanged
+unless this option is selected.
+
+* A (`X710M165`) packs adjacent BGRA pixels into one little-endian 64-bit
+  store on 8-byte aligned bases and pitches. B (`X710M164`) uses the previous
+  32-bit stores. B replaces the static grid in this profile only. Both retain
+  the producer wait, 2560 × 1600 conversion, post-write barrier and 600 RGB
+  comparisons per sampled frame. The byte count and lookup count stay the
+  same. Check for a real change on the target before drawing conclusions.
+* A reports `[display xs2]` with the five xs1 counters followed by completed
+  paired and scalar fallback frame counts. These counters precede ring
+  insertion. Missing, busy or ineligible samples cannot establish a speedup.
+  B uses xs1. Use the exact extracted menu for both entries as the control
+  tag is also used in the prior image.
+* Only A appends a `gates1` suffix to completed io2 observations. The early
+  and late samples read GCC and TLMM, without touching the peripherals again.
+  The late sample follows 200 display transfer calls or a 75 s timeout on
+  the existing board worker. Neither marker proves visible output. The main
+  io2 fields remain the initial probe. Repeated SHLOG snapshots repeat the
+  last publication. No additional clocks, rails or device drivers are enabled.
+  Each sample has a validity bit, QUP and PCIe AP vote masks ordered as in
+  their clock-off masks, GPIO44/45 mux nibbles, two clock-off masks,
+  PCIe domains and pin bits. GCC offsets follow
+  [SM8550 GCC](https://github.com/torvalds/linux/blob/master/drivers/clk/qcom/gcc-sm8550.c).
+  A vote is a request and does not establish ownership, bus readiness or
+  power. A clock can be gated by hardware while idle.
+
+For the same visible scene and duration, use the sequence numbers in each
+capture to select a continuous window independently. Retain any slow frames
+and dark runs in that window. Compare the start rate, interval percentiles,
+dark runs, RGB errors, fallback counts and sync timeouts. A CPU copy start
+rate cannot establish panel refresh or application rendering rate.
+
+```sh
+python3 -B scripts/m16/cadence.py "$LOG_WINDOW" "$MENU" --first "$FIRST" --last "$LAST"
+```

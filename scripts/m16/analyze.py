@@ -61,7 +61,7 @@ def band_report(rows, tag):
                         and 0 <= write < 2**32 and 0 <= read < 2**32 and 0 <= losses < 2**32
                         and 0 <= invalid <= 600 and 0 <= diff <= 600 and 0 <= mask < 2**24
                         and bool(mask) == bool(diff) and not (phase == 3 and write)
-                        and not (tag == 'X710M163A' and phase != 1)):
+                        and not (tag != 'X710M163B' and phase != 1)):
                     raise ValueError('fields')
                 event = dict(seq=seq, start_us=t, phase=('live','paint','hold')[phase-1],
                              slot=slot, src_stride=ss, dst_stride=ds, write_us=write, readback_us=read,
@@ -100,6 +100,7 @@ def band_report(rows, tag):
     return result
 
 
+COMBINED_TAGS = ('X710M164','X710M165')
 IO_TAGS = ('X710IOP','X710IOI','X710IOE')
 TOUCH = ('pending','map-failed','clock-gated','wrong-pinmux','wrong-protocol','timing-missing',
          'engine-busy','ready-for-id','transfer-failed','invalid-id','id-read','id-mismatch',
@@ -111,11 +112,31 @@ IO_FIELDS = ('mode touch wifi touch_clock_off wifi_clock_off wifi_domains wifi_p
              'peak_contacts other_events first_raw_quadrant').split()
 
 
+def gate_report(line):
+    tokens=line.split()
+    require(len(tokens)==17 and all(s.isascii() and s.isdigit() and len(s)<=3 for s in tokens),
+            'bad gate report')
+    stage,*values=map(int,tokens)
+    require(stage in (1,2,3),'bad observation stage')
+    def sample(v):
+        require(all(a<=limit for a,limit in zip(v,(1,31,63,255,31,63,3,31))),'gate fields out of range')
+        valid,tv,wv,mux,to,wo,dom,pins=v
+        if not valid:
+            require(not any(v),'invalid gate read has data')
+            return None
+        return dict(touch_votes=tv,wifi_votes=wv,mux_44_45=[mux&15,mux>>4],
+                    touch_clock_off=to,wifi_clock_off=wo,wifi_domains=dom,wifi_pins=pins)
+    early=sample(values[:8])
+    late=sample(values[8:])
+    require(stage!=1 or late is None,'premature late observation')
+    return dict(stage=('pending','initial','transfer-threshold','timeout')[stage],early=early,late=late)
+
+
 def io_report(rows, tag, args):
-    mode = 1 if tag=='X710M164' else IO_TAGS.index(tag)+1
+    mode = 1 if tag in COMBINED_TAGS else IO_TAGS.index(tag)+1
     tokens = args.split()
     require([s for s in tokens if s.startswith('xi=')] == [f'xi={mode}'], 'I/O menu mode mismatch')
-    require([t for t in tokens if t.startswith('xb=')]==(['xb=1'] if tag=='X710M164' else []), 'wrong display path')
+    require([t for t in tokens if t.startswith('xb=')]==(['xb=1'] if tag in COMBINED_TAGS else []), 'wrong display path')
     require(not {'touch','wifi','bluetooth','swipe','touch-hid'}.intersection(t.split('=')[0] for t in tokens),
             'conflicting board probe')
     ids = [s[3:] for s in tokens if s.startswith('ti=')]
@@ -128,7 +149,8 @@ def io_report(rows, tag, args):
         require(len(reports)<=1, 'duplicate I/O report')
         if not reports:
             continue
-        words = reports[0].split()[2:]
+        base,separator,gates=reports[0].partition(' gates1 ')
+        words = base.split()[2:]
         v2=reports[0].startswith('[x710 io2]')
         require(len(words)==len(IO_FIELDS)+(3 if v2 else 0) and all(w.isascii() and w.isdigit() and len(w)<=10 for w in words),
                 'malformed I/O report')
@@ -145,6 +167,9 @@ def io_report(rows, tag, args):
             r['bluetooth']=dict(sampled=bool(sample),uart14_clock_off=bool(off) if sample else None,
                 bt_enable=(r['wifi_pins']>>1)&1 if sample else None,shared_control=(r['wifi_pins']>>2)&1 if sample else None,
                 mux_76_79=[(mux>>(4*i))&15 for i in range(4)] if sample else None,hci_verified=False)
+        if separator:
+            require(tag=='X710M165' and v2,'unexpected gate sample')
+            r['gates']=gate_report(gates)
         pci = r['pci_dword']
         valid_vendor = (pci & 65535) not in (0,65535)
         expected_state = 9 if pci==0x110317cb else 8 if valid_vendor else 7
@@ -207,16 +232,26 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    if summary['tag']=='X710M164':
+    if summary['tag'] in COMBINED_TAGS:
         require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1','xi=1'}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        stats=[line.split()[2:] for row in rows for line in row.splitlines() if line.startswith('[display xs1]')]
-        require(all(len(line)==5 and all(x.isascii() and x.isdigit() and int(x)<2**32 for x in line)
-                    for line in stats),'invalid fence summary')
+        paired=summary['tag']=='X710M165'
+        prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
-        summary['display_sync']=dict(zip(fields,map(int,stats[-1]))) if stats else None
-    if summary['tag'] in IO_TAGS or summary['tag']=='X710M164':
+        if paired:
+            fields+=('paired_frames','fallback_frames')
+        summary['display_sync']=None
+        for row in rows:
+            lines=[line for line in row.splitlines() if line.startswith('[display xs')]
+            if not lines:
+                continue
+            require(len(lines)==1 and lines[0].startswith(prefix),'unexpected sync report')
+            values=lines[0][len(prefix):].split()
+            require(len(values)==len(fields) and all(x.isascii() and x.isdigit() and len(x)<=10 and
+                    int(x)<2**32 for x in values),'invalid fence summary')
+            summary['display_sync']=dict(zip(fields,map(int,values)))
+    if summary['tag'] in IO_TAGS or summary['tag'] in COMBINED_TAGS:
         summary['io'] = io_report(rows,summary['tag'],choices[0]['args'])
     return summary
 

@@ -11,6 +11,7 @@ import tomllib
 
 import analyze
 import build
+import cadence
 import verify
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,7 +49,7 @@ def harness(gop, tmp):
     run('clang++',*flags,'-target','arm64e-apple-macos','-ffreestanding','-fno-exceptions',
         '-fno-rtti','-Os','-DTARGET_OBJECT','-c',source,'-o','probe.o')
     obj = (tmp/'probe.o').read_bytes()
-    assert all(s in obj for s in (b'[display xb1]',b'X710M163A',b'X710M163B',b'_x710_band_report'))
+    assert all(s in obj for s in (b'[display xb1]',b'X710M163A',b'X710M163B',b'X710M165',b'[display xs2]',b'_x710_band_report'))
     print('PASS pinned stage and freestanding arm64e Mach-O fragment',len(obj),'bytes')
     # Keep the actual embedded instructions for the arm64e compile above.
     # Only the Linux test replaces counters and the barrier with a fault injection point.
@@ -106,6 +107,28 @@ def run_suite(gop, old, output):
         live = run(1,a,2,0,1)
         assert run(1,'X710M164',2,0,1)==live
         assert not run(2,'X710M164',2,0,0)
+        assert run(1,build.PAIRED,2,0,1)==live
+        for opts in [(2,build.PAIRED,2,0),(1,build.PAIRED,2,1),(1,build.PAIRED,1,0),(1,build.PAIRED+'X',2,0)]:
+            assert not run(*opts,0)
+        wide=tomllib.loads(build.menu_from(old,bands=True,io_probe=True,paired=True).decode())
+        entry=wide['entry'][0]
+        result=analyze.analyze(capture(entry,live+'[display xs2] 7 0 0 0 0 7 0\n'),wide)
+        assert result['bands']['records']==result['display_sync']['paired_frames']==7
+        assert not result['display_sync']['fallback_frames']
+        timing=cadence.measure(result,1)
+        assert timing['records']==7 and timing['mismatching_frames']==1
+        assert timing['elapsed_us']==result['bands']['events'][-1]['start_us']-result['bands']['events'][0]['start_us']
+        assert timing['copy_starts_per_s']==6000000/timing['elapsed_us']
+        assert 0<timing['write_wall_fraction']<1
+        for bad in ((1,1),(1,8),(0,7)):
+            try:
+                cadence.measure(result,*bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('invalid timing range accepted')
+        print('PASS copy intervals, range checks and partial last interval exclusion')
+        print('PASS paired writes vs scalar across all RGB half codes, aligned, padded, base and pitch fallbacks, SHLOG counters')
         static = run(2,b,2,0,2)
         run(2,b,2,0,2,True)
         print('PASS ASan/UBSan live, disabled, 20480 and padded, alternating, nonfinite, CPU and post-write faults, hold, resume, cancel, ring wrap')

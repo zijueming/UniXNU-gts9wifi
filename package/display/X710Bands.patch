@@ -10,7 +10,7 @@
 +                            uint32_t width,uint32_t height,x710::Probe *probe) {
      const uint8_t *table=halfTable();
      if(!table || dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*8 || !height ||
-@@ -539,10 +540,6 @@
+@@ -539,10 +540,7 @@
          const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
          volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
 -        for(uint32_t x=0;x<width;++x) {
@@ -20,10 +20,11 @@
 -            out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
 -        }
 +        if(probe && y%x710::step(y)==0)probe->copyRow(y,in,out,table);
++        else if(probe && probe->paired)x710::pairs(in,out,0,width,table);
 +        else for(uint32_t x=0;x<width;++x)out[x]=x710::pixel(in[x],table);
      }
      return true;
-@@ -4043,4 +4040,13 @@
+@@ -4043,4 +4041,13 @@
          gopTimedPresent=(tpMode!=0);
          startVsync();startDirect();
 +        // A CPU copy still has a GPU producer. Allocate only the existing
@@ -37,25 +38,25 @@
 +        }
          if(!latchTimer && !wakeTimer) {
              if(IOWorkLoop *loop=getWorkLoop()) {
-@@ -4362,4 +4368,5 @@
+@@ -4362,4 +4369,5 @@
      }
      IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
 +        if(!ordinal && primary)x710::cancel();
          PmCallGuard pmGuard(this);
          if(!pmGuard.canUseLogicalPm)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
-@@ -4841,4 +4848,5 @@
+@@ -4841,4 +4849,5 @@
          }
          if(presentNotDue(request))return;
 +        if(ml)x710::cancel();
          if(ml && kickOnceMultiLayer(request))return;
          if(gpuBypassNext){gpuBypassNext=false;gpuBypass=true;}
-@@ -4853,4 +4861,5 @@
+@@ -4853,4 +4862,5 @@
          memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
          if(!surface) {
 +            x710::cancel();
              // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
              PE_Video blank={};
-@@ -4920,4 +4929,23 @@
+@@ -4920,4 +4930,23 @@
              if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
          }
 +        // Before even the legacy centre-pixel read, wait outside the
@@ -79,7 +80,7 @@
 +        }
          noteSurface(surface,memory);
          if(half) {
-@@ -4999,5 +5027,8 @@
+@@ -4999,5 +5028,8 @@
          gpuBypass=false;
          gpuPrevShadowValid=shadowValid;
 -        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
@@ -89,7 +90,7 @@
 +        if(!xb && nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
              // The GPU writes the scanout memory behind the CPU's back: prior shadow state was
              // saved above so an undelivered withdrawal can restore it safely (m2).
-@@ -5042,15 +5073,30 @@
+@@ -5042,15 +5074,30 @@
          if(half) {
              if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
 +            auto dst=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());

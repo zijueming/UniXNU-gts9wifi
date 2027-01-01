@@ -41,22 +41,27 @@ public:
     ~Window(){if(mapping)mapping->release();}
 };
 constexpr unsigned offBit=1u<<31;
-static unsigned offMask(const volatile uint32_t *gcc,const unsigned *offsets,unsigned count) {
+static unsigned offMask(const volatile uint32_t *gcc,const unsigned *offsets,unsigned count,bool *valid) {
     unsigned mask=0;
-    for(unsigned i=0;i<count;++i)if(gcc[offsets[i]/4]&offBit)mask|=1u<<i;
+    for(unsigned i=0;i<count;++i) {
+        const unsigned branch=gcc[offsets[i]/4];
+        if(branch==0xffffffffu && valid)*valid=false;
+        if(branch&offBit)mask|=1u<<i;
+    }
     return mask;
 }
-static bool touchClocks(Report &r,const volatile uint32_t *gcc) {
+static bool touchClocks(Report &r,const volatile uint32_t *gcc,bool *valid=nullptr) {
     // QUP1 M/S AHB, core, core 2x and SE4. Conservatively skip gated clocks.
     constexpr unsigned regs[]={0x2327c,0x23280,0x23284,0x23294,0x184e4};
-    r.tOff=offMask(gcc,regs,5);
+    r.tOff=offMask(gcc,regs,5,valid);
     return !r.tOff;
 }
-static bool wifiClocks(Report &r,const volatile uint32_t *gcc) {
+static bool wifiClocks(Report &r,const volatile uint32_t *gcc,bool *valid=nullptr) {
     constexpr unsigned regs[]={0x6b020,0x6b02c,0x6b038,0x6b03c,0x6b048,0x6b01c};
     const unsigned core=gcc[0x6b004/4],phy=gcc[0x6c000/4];
     r.gdsc=(core>>31)|((phy>>31)<<1);
-    r.wOff=offMask(gcc,regs,6);
+    r.wOff=offMask(gcc,regs,6,valid);
+    if((core==0xffffffffu || phy==0xffffffffu) && valid)*valid=false;
     if(core==0xffffffffu || phy==0xffffffffu || r.gdsc!=3){r.w=WPower;return false;}
     if(r.wOff){r.w=WClock;return false;}
     return true;
@@ -210,6 +215,30 @@ static void touch(Report &r,const volatile uint32_t *gcc,const volatile uint32_t
     for(unsigned i=count;i>0;--i)p[regs[i-1]/4]=saved[i-1];
 }
 
+// Only the combined M16.5 observer requests the extra measurements.
+// The second sample never opens GENI, DBI or a PCI config window.
+constexpr unsigned Recheck=1u<<24;
+static GateSample gates(const volatile uint32_t *gcc,const volatile uint32_t *tlmm) {
+    const unsigned votes=gcc[0x52008/4],sda=tlmm[44*0x400],scl=tlmm[45*0x400];
+    if(votes==0xffffffffu || sda==0xffffffffu || scl==0xffffffffu)return {};
+    // gcc-sm8550.c, QUP1 M/S AHB, core, core 2x, SE4 and six PCIe0 branches.
+    const unsigned qup=((votes>>20)&3u)|(((votes>>19)&1u)<<2)|
+                       (((votes>>18)&1u)<<3)|(((votes>>26)&1u)<<4);
+    const unsigned mux=((sda>>2)&15u)|(((scl>>2)&15u)<<4);
+    Report obs={};
+    bool valid=true;
+    touchClocks(obs,gcc,&valid);
+    wifiClocks(obs,gcc,&valid);
+    if(!valid)return {};
+    unsigned pins=0;
+    constexpr unsigned lines[]={80,81,82,94,96};
+    for(unsigned i=0;i<5;++i) {
+        const unsigned cfg=tlmm[lines[i]*0x400],io=tlmm[lines[i]*0x400+1];
+        if(cfg==0xffffffffu || io==0xffffffffu)return {};
+        pins|=((io>>((cfg>>9)&1u))&1u)<<i;
+    }
+    return {qup,votes&63u,mux,obs.tOff,obs.wOff,obs.gdsc,pins,1};
+}
 static void worker(void *arg,wait_result_t) {
     const unsigned opts=unsigned(reinterpret_cast<uintptr_t>(arg));
     Report r={};
@@ -227,7 +256,17 @@ static void worker(void *arg,wait_result_t) {
             for(unsigned i=0;i<750 && native_legacy_transfer_calls<2;++i)IOSleep(100);
             if(native_legacy_transfer_calls<2)r.t=TNoDesktop;
         }
-        if(r.t==TPending)touch(r,gcc.p,tlmm.p,opts>>8);
+        if(r.t==TPending)touch(r,gcc.p,tlmm.p,(opts>>8)&0xffffu);
+        if((opts&Recheck) && r.mode==Observe) {
+            r.early=gates(gcc.p,tlmm.p);
+            r.gateStage=1;
+            publish(r);
+            // Bounded sleep on this worker only. A transfer call can fail.
+            // It is a timing marker, never evidence of a visible desktop.
+            for(unsigned i=0;i<150 && native_legacy_transfer_calls<200;++i)IOSleep(500);
+            r.gateStage=native_legacy_transfer_calls>=200?2:3;
+            r.late=gates(gcc.p,tlmm.p);
+        }
     }
     for(unsigned n=0;n<4;++n){if(publish(r))break;IOSleep(1);}
 }
@@ -240,11 +279,11 @@ static unsigned options() {
     const char *names[]={"touch","wifi","bluetooth","swipe","touch-hid"};
     for(auto name:names)if(PE_parse_boot_argn(name,&conflict,sizeof conflict))return 0;
     if(PE_parse_boot_argn("xb",&conflict,sizeof conflict)) {
-        if(mode!=Observe || strcmp(tag,"X710M164") || conflict!=1)return 0;
+        if(mode!=Observe || (strcmp(tag,"X710M164") && strcmp(tag,"X710M165")) || conflict!=1)return 0;
         unsigned dpu=2,half=0;
         if(!PE_parse_boot_argn("dpu-scanout",&dpu,sizeof dpu) || dpu ||
            !PE_parse_boot_argn("fb-half",&half,sizeof half) || half!=2)return 0;
-        return Observe;
+        return !strcmp(tag,"X710M165")?Observe|Recheck:unsigned(Observe);
     }
     if(mode==Observe && !strcmp(tag,"X710IOP"))return mode;
     if(mode==Identify && !strcmp(tag,"X710IOI"))return mode;
@@ -274,5 +313,12 @@ extern "C" unsigned x710_io_report(char *row,unsigned cap) {
         "[x710 io2] %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
         r.mode,r.t,r.w,r.tOff,r.wOff,r.gdsc,r.pins,r.irq,r.protocol,r.devId,r.pcie,r.link,r.reason,
         r.batches,r.presses,r.moves,r.releases,r.peak,r.other,r.quadrant,r.btSample,r.btClockOff,r.btMux);
-    return n>0 && unsigned(n)<cap?unsigned(n):0;
+    if(n<=0 || unsigned(n)>=cap)return 0;
+    if(!r.gateStage)return unsigned(n);
+    const auto &a=r.early,&b=r.late;
+    const int m=snprintf(row+n,cap-unsigned(n),
+        " gates1 %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+        r.gateStage,a.valid,a.touchVotes,a.wifiVotes,a.mux,a.tOff,a.wOff,a.domains,a.pins,
+        b.valid,b.touchVotes,b.wifiVotes,b.mux,b.tOff,b.wOff,b.domains,b.pins);
+    return m>0 && unsigned(m)<cap-unsigned(n)?unsigned(n)+unsigned(m):0;
 }
