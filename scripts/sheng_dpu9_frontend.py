@@ -7,13 +7,14 @@ import tempfile
 
 # Public GopFramebuffer 9c23b508. Re-review both sides when changing the pin.
 INPUTS = {
+    'NativeHalfCodes.h': 'a7271b437deb79b1c5e2fc59e6d06a70ba07edca7155ba408222de978c48dcef',
     'NativeDpuBackend.h': 'c21c6e8642d2a8e20922363d818cc26f1e69acc84a5462383347d44b1d0abee8',
     'NativeLegacyDisplay.cpp': 'cc5c7439f72b527bc2c69c2be11471dfb9f0b8881352b3b4885e135a39c6d008',
 }
 OUTPUTS = {
     'NativeDpuBackend.h': 'b3aca771a29d7b314e35252cd18886cea7599eb58f38a3ed22f2ffc8520da221',
 }
-INCLUDES = ('ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc')
+INCLUDES = ('X710Bands.h', 'ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc')
 PATCHED = ('NativeLegacyDisplay.cpp',)
 
 
@@ -36,7 +37,15 @@ def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
         for name, expected in OUTPUTS.items():
             if hashlib.sha256((work / name).read_bytes()).hexdigest() != expected:
                 raise ValueError(f'Unexpected sheng display patch result for {name}')
-        patched_display = (work / 'NativeLegacyDisplay.cpp').read_text()
+        intermediate = (work / 'NativeLegacyDisplay.cpp').read_bytes()
+        if hashlib.sha256(intermediate).hexdigest() != '6ef46ad6360d8fb35af6aa142de38f9ef5220db15c3384c08be05576bb6e8f69':
+            raise ValueError('Unexpected intermediate sheng display source')
+        subprocess.run(['patch', '-f', '-s', '-F', '0', '-p1', '-i', board / 'X710Bands.patch'],
+                       cwd=work, check=True, timeout=30)
+        staged = (work / 'NativeLegacyDisplay.cpp').read_bytes()
+        if hashlib.sha256(staged).hexdigest() != '1b609e6d17ed759166d56b5fc10d217f1aa53c23d4aab61be961e54cef9bb418':
+            raise ValueError('Unexpected SM-X710 display instrumentation')
+        patched_display = staged.decode()
         if 'if(native_legacy_direct[0]==0)return;' not in patched_display:
             raise ValueError('GOP console handoff guard missing')
         for name in INCLUDES:

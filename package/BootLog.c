@@ -525,6 +525,7 @@ extern volatile uint32_t native_adreno_ib_log_count __attribute__((weak_import))
 extern unsigned native_legacy_properties_now(char *, unsigned) __attribute__((weak_import));
 extern unsigned native_legacy_clients_dump(char *, unsigned) __attribute__((weak_import));
 extern unsigned native_legacy_swap_timeline(char *, unsigned) __attribute__((weak_import));
+extern unsigned x710_band_report(unsigned *, char *, unsigned) __attribute__((weak_import));
 extern unsigned native_legacy_prepare_report(char *, unsigned) __attribute__((weak_import));
 extern char native_adreno_metal_rows[48][96] __attribute__((weak_import));
 extern unsigned native_legacy_state_words(char *, unsigned) __attribute__((weak_import));
@@ -3224,6 +3225,16 @@ static void writer(void *arg, wait_result_t result) {
         for (unsigned j = 0; j < 4; ++j) v[j] = direct_obs[i + j];
         snprintf(row, sizeof row, dobs_fmt, i, v[0], v[1], v[2], v[3]);
         text = put((char *)boot_log_buffer, text, LogSlotBlocks * LogBlock, row, sizeof row);
+      }
+    }
+    // Append complete records after existing groups, newest first. Never enlarge the slot.
+    if (log_display_on && &x710_band_report) {
+      char row[224];
+      unsigned cursor = 0;
+      for (unsigned i = 0; i < 32 && text + sizeof row + 1 < LogSlotBlocks * LogBlock; ++i) {
+        if (!x710_band_report(&cursor, row, sizeof row)) break;
+        text = put((char *)boot_log_buffer, text, LogSlotBlocks * LogBlock, row, sizeof row);
+        if (!cursor) break;
       }
     }
     LOG_AT("ufs slot write");

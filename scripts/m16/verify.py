@@ -12,7 +12,7 @@ import tomllib
 import build as b
 
 
-def service_test(plist, args, timing_test):
+def service_test(plist, args, both_active):
     job = plistlib.loads(plist)
     assert job['Label'] == b.LABEL and job['RunAtLoad'] is True
     assert job['KeepAlive'] == {'SuccessfulExit': False}
@@ -30,9 +30,10 @@ def service_test(plist, args, timing_test):
             path.write_text('#!/bin/sh\n' + body + '\n')
             path.chmod(0o755)
         command = command.replace('/usr/sbin/sysctl', tmp + '/sysctl').replace('/usr/bin/caffeinate', tmp + '/caffeinate')
+        tag = next(t for t in args[0].split() if t.startswith('build-tag='))
         for cmdline, rc, result, fail in [
-            (args[0], 0, '-d\n', '0'), (args[1], 0, '-d\n' if timing_test else '', '0'), (args[2], 0, '', '0'),
-            ('', 0, '', '0'), ('build-tag=X710M1620' if timing_test else 'build-tag=X710M1610', 0, '', '0'), ('xbuild-tag=X710M161', 0, '', '0'),
+            (args[0], 0, '-d\n', '0'), (args[1], 0, '-d\n' if both_active else '', '0'), (args[2], 0, '', '0'),
+            ('', 0, '', '0'), (tag+'0', 0, '', '0'), ('x'+tag, 0, '', '0'),
             (args[0], 1, '', '1'),
         ]:
             r = subprocess.run([shell, option, command], capture_output=True, text=True,
@@ -41,7 +42,7 @@ def service_test(plist, args, timing_test):
     print('PASS launchd plist and 7 shell tests with mocked sysctl/caffeinate')
 
 
-def verify(dest, source, loader, codec):
+def verify(dest, source, loader, codec, bands=None):
     info = json.loads((dest / 'manifest.json').read_bytes())
     check = b.check
     check(b.sha((dest / info['boot_image']).read_bytes()) == info['boot_sha256'], 'image digest')
@@ -50,7 +51,13 @@ def verify(dest, source, loader, codec):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    assert {k for k in info['payload'] if info['payload'][k] != old['payload'][k]} == {b.ADDON}
+    assert (info['version'] == 'M16.3') == bool(bands)
+    changed = {b.ADDON}
+    if bands:
+        changed.add(b.KERNEL)
+        assert info['payload'][b.KERNEL] == json.loads((bands/'seal.json').read_text())['kernel_sha256']
+        assert (payload/b.KERNEL).read_bytes() == (bands/b.KERNEL).read_bytes()
+    assert {k for k in info['payload'] if info['payload'][k] != old['payload'][k]} == changed
     assert set(info['payload']) == set(old['payload'])
     reader = runpy.run_path(str(codec))['read']
     with tempfile.TemporaryDirectory() as tmp:
@@ -66,9 +73,11 @@ def verify(dest, source, loader, codec):
     for entry in new['entry'][2:]:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2')
+    assert info['version'] in ('M16.1','M16.2','M16.3')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
+    if bands:
+        tags = b.BAND_TAGS
     for e, tag in zip(new['entry'], tags):
         assert e['type'] == 'xnu' and e['path'] == 'Payloads/kernel.macho' and e['initrd'] == 'Payloads/scratch-data.img'
         expected = old['default_args'].replace('build-tag=X710r10', 'log-power=1 build-tag='+tag)
@@ -76,15 +85,18 @@ def verify(dest, source, loader, codec):
             rate = 'vsync=60' if e['id'] == 'xnu' else 'vsync=120'
             expected = expected.replace(' vsync=120 ', ' ').replace(' build-tag=', ' '+rate+' build-tag=')
             assert rate in e['args'][-80:].split()
+        if bands:
+            xb = '1' if e['id'] == 'xnu' else '2'
+            expected = expected.replace(' vsync-fixed=1 ', ' ').replace(' build-tag=', ' dpu-scanout=0 xb='+xb+' build-tag=')
         assert e['args'] == expected
         assert len(e['args'].encode('ascii')) < 1000
     assert 'data-reset' not in str(new) and 'gpu-power=0' not in str(new)
     print('PASS both desktop entries, different tags, same GPU settings, no reset of Data')
-    service_test(after[-1][2], [*lines,old['default_args']], timing_test)
+    service_test(after[-1][2], [*lines,old['default_args']], timing_test or bool(bands))
     env = dict(os.environ, LD_PRELOAD=subprocess.check_output(['gcc','-print-file-name=libubsan.so'],text=True).strip())
     for kind, name in [('kernel-parser','kernel.macho'),('adt-window','kernel.macho.adt'),('packed-ramdisk','scratch-data.img')]:
         subprocess.run(['python3', loader/'Test'/('run-test-'+kind+'.py'), payload/name], check=True,env=env)
-    print('PASS DarwinBoot tests, unchanged kernel, ADT, trust cache, VROOT and Data seed')
+    print('PASS DarwinBoot tests, unchanged ADT, trust cache, VROOT and Data seed')
 
 
 if __name__ == '__main__':
@@ -93,4 +105,5 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser()
     for arg in ('dest','source','loader','codec'):
         p.add_argument(arg,type=Path)
+    p.add_argument('--bands', type=Path)
     verify(**vars(p.parse_args()))

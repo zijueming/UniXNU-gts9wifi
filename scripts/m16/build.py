@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 import tomllib
+import uuid
 import zlib
 
 R10 = '2aee770f9c671972d0091bd42e887f3b00bdf7b98c66a87db549c478827779d8'
@@ -25,6 +26,8 @@ ADDON = 'kernel.macho.gpuaddon'
 LABEL = 'org.unixnu.x710.display-awake'
 JOB = 'Library/LaunchDaemons/' + LABEL + '.plist'
 ON, OFF = 'X710M161', 'X710M16B'
+BAND_TAGS = ('X710M163A', 'X710M163B')
+KERNEL = 'kernel.macho'
 IMAGE = 'Mu-gts9wifi-M16.1-display-boot.img'
 ENV = dict(os.environ, TZ='UTC', SOURCE_DATE_EPOCH='315532800', MTOOLS_SKIP_CHECK='1', LC_ALL='C')
 
@@ -46,10 +49,12 @@ def pad(data, alignment=8):
     return data + bytes(-len(data) % alignment)
 
 
-def display_service(timing_test=False):
+def display_service(timing_test=False, bands=False):
     # Data survives boot selection. Only our exact tag may hold the assertion.
     # An intentional exit on rollback/control must not cause a launchd retry.
     match = '*" build-tag=X710M162 "*|*" build-tag=X710M162C "*' if timing_test else f'*" build-tag={ON} "*'
+    if bands:
+        match = '|'.join(f'*" build-tag={tag} "*' for tag in BAND_TAGS)
     command = (
         'args=$(/usr/sbin/sysctl -n kern.bootargs) || exit 1\n'
         'case " $args " in\n'
@@ -62,10 +67,10 @@ def display_service(timing_test=False):
                                 ThrottleInterval=15))
 
 
-def add_service(blob, timing_test=False):
+def add_service(blob, timing_test=False, bands=False):
     magic, count, flags, total = struct.unpack_from('<8sIIQ', blob)
     check((magic, count, flags, total) == (b'NGPUADD2', 364, 0, len(blob)), 'addon header')
-    name, body = JOB.encode() + b'\0', display_service(timing_test)
+    name, body = JOB.encode() + b'\0', display_service(timing_test, bands)
     check(len(name) <= 160 and name not in blob, 'job path')
     compressed = zlib.compress(body, 9)
     record = struct.pack('<IIQQ', len(name), 0o644, len(body), len(compressed))
@@ -73,7 +78,8 @@ def add_service(blob, timing_test=False):
     return struct.pack('<8sIIQ', magic, count + 1, flags, total + len(record)) + blob[24:] + record
 
 
-def menu_from(old, timing_test=False):
+def menu_from(old, timing_test=False, bands=False):
+    check(not (timing_test and bands), 'choose a single display experiment')
     check(sha(old) == R10_MENU, 'source menu')
     before = tomllib.loads(old.decode())
     base = before['entry'][0]
@@ -90,12 +96,19 @@ def menu_from(old, timing_test=False):
     if timing_test:
         entries = [('xnu', 'M16.2 A - desktop timing 60 Hz', 'X710M162'),
                    ('control', 'M16.2 B - desktop timing 120 Hz', 'X710M162C')]
+    if bands:
+        entries = [('xnu', 'M16.3 A - live desktop band probes', BAND_TAGS[0]),
+                   ('control', 'M16.3 B - one 10s static color grid', BAND_TAGS[1])]
     for key, title, tag in entries:
         tokens = args[:-2] + ['log-power=1', 'build-tag=' + tag, args[-1]]
         if timing_test:
             # Keep the software rate in the diagnostic log's final 80 bytes.
             tokens.remove('vsync=120')
             tokens.insert(-2, 'vsync=60' if key == 'xnu' else 'vsync=120')
+        if bands:
+            # NativeLegacyDisplay defaults locked to 1. Keep the same software cadence.
+            tokens.remove('vsync-fixed=1')
+            tokens[-2:-2] = ['dpu-scanout=0', 'xb=1' if key == 'xnu' else 'xb=2']
         line = ' '.join(tokens)
         keys = {a.split('=')[0] for a in tokens}
         check(len(line.encode('ascii')) < 1000 and len(tokens) == len(keys), 'argument bounds')
@@ -158,9 +171,30 @@ def files(root):
     return {f.relative_to(root).as_posix(): sha(f.read_bytes()) for f in root.rglob('*') if f.is_file()}
 
 
-def build(source, tiano, dest, timing_test=False):
+def bands_kernel(stage, payload):
+    """Require the already prepared, sealed M16.3 kernel and matching Stage 6 metadata."""
+    k = (stage / KERNEL).read_bytes()
+    sealed = json.loads((stage / 'seal.json').read_text())
+    ci = json.loads((stage / 'payload.json').read_text())
+    inputs = json.loads((stage / 'inputs.json').read_text())
+    digest = sha(k)
+    check(digest == sealed['kernel_sha256'] and digest != ci['kernel_sha256'], 'expected post-staging kernel')
+    check(struct.unpack_from('<4I', k) == (0xfeedfacf, 0x100000c, 0xc0000002, 12), 'arm64e kernel collection')
+    check(all(marker in k for marker in (b'[display xb1]', b'X710M163A', b'X710M163B', b'x710-ram-data')),
+          'missing M16.3 kernel probes')
+    for key, name in [('data_ramdisk', 'scratch-data.img'), ('trust_cache', KERNEL+'.trustcache'),
+                      ('gpu_addon', ADDON)]:
+        check(sha((payload/name).read_bytes()) == ci[key+'_sha256'], 'review changed CI payload: '+name)
+    uid = str(uuid.UUID(inputs['data_volume_uuid'])).upper().encode()
+    old = (payload/KERNEL).read_bytes()
+    check(uid in k and uid in old and digest != sha(old), 'incompatible Data UUID or stale kernel')
+    return k
+
+
+def build(source, tiano, dest, timing_test=False, bands=None):
     boot = source.read_bytes()
     check(sha(boot) == R10 and sha(tiano.read_bytes()) == TIANO, 'input digest')
+    version = 'M16.3' if bands else ('M16.2' if timing_test else 'M16.1')
     header, shim, packed, dtb = unpack_boot(boot)
     original = split_chunks(packed)
     dest.mkdir(exist_ok=False, parents=True)
@@ -177,11 +211,15 @@ def build(source, tiano, dest, timing_test=False):
         directory = root / 'EFI/UniXNU'
         payload = directory / 'Payloads'
         before = files(root)
-        menu = menu_from((directory/'unixnu.toml').read_bytes(), timing_test)
+        allowed = {'EFI/UniXNU/unixnu.toml', 'EFI/UniXNU/Payloads/'+ADDON}
+        menu = menu_from((directory/'unixnu.toml').read_bytes(), timing_test, bool(bands))
+        if bands:
+            (payload/KERNEL).write_bytes(bands_kernel(bands, payload))
+            allowed.add('EFI/UniXNU/Payloads/'+KERNEL)
         (dest/'menu.toml').write_bytes(menu)
         (directory/'unixnu.toml').write_bytes(menu)
         addon = payload / ADDON
-        addon.write_bytes(add_service(addon.read_bytes(), timing_test))
+        addon.write_bytes(add_service(addon.read_bytes(), timing_test, bool(bands)))
         # Replace the scratch FAT entirely. mcopy -o leaves the old compressed
         # addon and stale boot arguments in unallocated clusters.
         for path in root.rglob('*'):
@@ -194,12 +232,12 @@ def build(source, tiano, dest, timing_test=False):
         del rebuilt
         after = files(root)
         check(before.keys() == after.keys() and {k for k in before if before[k] != after[k]} ==
-              {'EFI/UniXNU/unixnu.toml', 'EFI/UniXNU/Payloads/'+ADDON}, 'unexpected changes')
+              allowed, 'unexpected changes')
         rb = dest / 'readback'
         rb.mkdir()
         run('mcopy', '-i', fat, '-s', '::/EFI', rb)
         check(files(rb) == after, 'FAT round trip')
-        print('PASS only menu and addon changed', flush=True)
+        print('PASS changed files', sorted(allowed), flush=True)
         def chunk_at(i):
             with fat.open('rb') as f:
                 f.seek(i*CHUNK)
@@ -217,6 +255,8 @@ def build(source, tiano, dest, timing_test=False):
         h = bytearray(header)
         struct.pack_into('<I', h, 8, len(stream))
         img = dest / (IMAGE.replace('M16.1-display', 'M16.2-timing-test') if timing_test else IMAGE)
+        if bands:
+            img = dest / IMAGE.replace('M16.1-display', 'M16.3-bands')
         img.write_bytes(bytes(h) + pad(stream, 4096))
         h2, s2, p2, d2 = unpack_boot(img.read_bytes())
         check(h2[:8]+h2[12:] == header[:8]+header[12:] and s2[:16]+s2[24:] == shim[:16]+shim[24:]
@@ -225,7 +265,7 @@ def build(source, tiano, dest, timing_test=False):
             i, chunk = item
             check(convert(tiano, chunk, False) == chunk_at(i), f'final chunk {i}')
         list(pool.map(verify, enumerate(split_chunks(p2))))
-    info = dict(version='M16.2' if timing_test else 'M16.1', base_commit=ORIGIN, source_boot_sha256=R10, boot_image=img.name,
+    info = dict(version=version, base_commit=ORIGIN, source_boot_sha256=R10, boot_image=img.name,
                 boot_bytes=img.stat().st_size, boot_sha256=sha(img.read_bytes()), dtb_sha256=sha(dtb),
                 fat_sha256=sha(fat.read_bytes()), menu_sha256=sha(menu), payload=files(payload),
                 chunks_verified=COUNT, changed_chunks=sum(a != b for a,b in zip(original,chunks)),
@@ -238,6 +278,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ('source', 'tiano', 'dest'):
         parser.add_argument(arg, type=Path)
-    parser.add_argument('--timing-test', action='store_true', help='M16.2 software cadence comparison')
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument('--bands', type=Path, help='prepared M16.3 kernel stage directory')
+    profile.add_argument('--timing-test', action='store_true', help='M16.2 software cadence comparison')
     options = parser.parse_args()
-    build(options.source, options.tiano, options.dest, options.timing_test)
+    build(options.source, options.tiano, options.dest, options.timing_test, options.bands)
