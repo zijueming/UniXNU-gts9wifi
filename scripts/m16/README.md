@@ -41,3 +41,15 @@ frame, an advancing clock or other changing content, 30 minutes without input an
 three cold boots. Record any dimming, blanking or composition freeze. If available,
 check pmset -g assertions in macOS for caffeinate and PreventUserIdleDisplaySleep.
 No firmware installation or reboot is performed by these scripts.
+
+## M16.2 timing comparison
+
+Pass --timing-test to build.py to make the M16.2 comparison image from the same
+pinned r10 image. Omit the flag to reproduce M16.1. Verify each output with verify.py.
+The X710M162 default requests vsync=60. X710M162C requests vsync=120. Both tags
+enable the display assertion on this image. Both retain the same FP16, GPU, Metal,
+Data, power logging and other settings. This changes the software refresh request
+only. It does not program DSI or guarantee a particular physical refresh rate.
+A stable picture must be verified on the device. If the panel visibly flickers,
+stop the trial. A brief comparison with recovery and the boot menu helps localize
+the first stage that flickers. No need to watch a flashing screen for a long period.

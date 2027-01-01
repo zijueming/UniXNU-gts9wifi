@@ -12,7 +12,7 @@ import tomllib
 import build as b
 
 
-def service_test(plist, args):
+def service_test(plist, args, timing_test):
     job = plistlib.loads(plist)
     assert job['Label'] == b.LABEL and job['RunAtLoad'] is True
     assert job['KeepAlive'] == {'SuccessfulExit': False}
@@ -31,8 +31,8 @@ def service_test(plist, args):
             path.chmod(0o755)
         command = command.replace('/usr/sbin/sysctl', tmp + '/sysctl').replace('/usr/bin/caffeinate', tmp + '/caffeinate')
         for cmdline, rc, result, fail in [
-            (args[0], 0, '-d\n', '0'), (args[1], 0, '', '0'), (args[2], 0, '', '0'),
-            ('', 0, '', '0'), ('build-tag=X710M1610', 0, '', '0'), ('xbuild-tag=X710M161', 0, '', '0'),
+            (args[0], 0, '-d\n', '0'), (args[1], 0, '-d\n' if timing_test else '', '0'), (args[2], 0, '', '0'),
+            ('', 0, '', '0'), ('build-tag=X710M1620' if timing_test else 'build-tag=X710M1610', 0, '', '0'), ('xbuild-tag=X710M161', 0, '', '0'),
             (args[0], 1, '', '1'),
         ]:
             r = subprocess.run([shell, option, command], capture_output=True, text=True,
@@ -66,13 +66,21 @@ def verify(dest, source, loader, codec):
     for entry in new['entry'][2:]:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    for e, tag in zip(new['entry'], [b.ON,b.OFF]):
+    assert info['version'] in ('M16.1','M16.2')
+    timing_test = info['version'] == 'M16.2'
+    tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
+    for e, tag in zip(new['entry'], tags):
         assert e['type'] == 'xnu' and e['path'] == 'Payloads/kernel.macho' and e['initrd'] == 'Payloads/scratch-data.img'
-        assert e['args'] == old['default_args'].replace('build-tag=X710r10', 'log-power=1 build-tag='+tag)
+        expected = old['default_args'].replace('build-tag=X710r10', 'log-power=1 build-tag='+tag)
+        if timing_test:
+            rate = 'vsync=60' if e['id'] == 'xnu' else 'vsync=120'
+            expected = expected.replace(' vsync=120 ', ' ').replace(' build-tag=', ' '+rate+' build-tag=')
+            assert rate in e['args'][-80:].split()
+        assert e['args'] == expected
         assert len(e['args'].encode('ascii')) < 1000
     assert 'data-reset' not in str(new) and 'gpu-power=0' not in str(new)
     print('PASS both desktop entries, different tags, same GPU settings, no reset of Data')
-    service_test(after[-1][2], [*lines,old['default_args']])
+    service_test(after[-1][2], [*lines,old['default_args']], timing_test)
     env = dict(os.environ, LD_PRELOAD=subprocess.check_output(['gcc','-print-file-name=libubsan.so'],text=True).strip())
     for kind, name in [('kernel-parser','kernel.macho'),('adt-window','kernel.macho.adt'),('packed-ramdisk','scratch-data.img')]:
         subprocess.run(['python3', loader/'Test'/('run-test-'+kind+'.py'), payload/name], check=True,env=env)

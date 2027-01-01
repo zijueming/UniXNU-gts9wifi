@@ -1,4 +1,4 @@
-"""SM-X710 M16.1 display-only repack of a verified r10 boot image. No device I/O."""
+"""SM-X710 M16 display-only repack of a verified r10 boot image. No device I/O."""
 import argparse
 import concurrent.futures
 import gzip
@@ -46,13 +46,14 @@ def pad(data, alignment=8):
     return data + bytes(-len(data) % alignment)
 
 
-def display_service():
+def display_service(timing_test=False):
     # Data survives boot selection. Only our exact tag may hold the assertion.
     # An intentional exit on rollback/control must not cause a launchd retry.
+    match = '*" build-tag=X710M162 "*|*" build-tag=X710M162C "*' if timing_test else f'*" build-tag={ON} "*'
     command = (
         'args=$(/usr/sbin/sysctl -n kern.bootargs) || exit 1\n'
         'case " $args " in\n'
-        f'  *" build-tag={ON} "*) exec /usr/bin/caffeinate -d ;;\n'
+        f'  {match}) exec /usr/bin/caffeinate -d ;;\n'
         '  *) exit 0 ;;\n'
         'esac\n'
     )
@@ -61,10 +62,10 @@ def display_service():
                                 ThrottleInterval=15))
 
 
-def add_service(blob):
+def add_service(blob, timing_test=False):
     magic, count, flags, total = struct.unpack_from('<8sIIQ', blob)
     check((magic, count, flags, total) == (b'NGPUADD2', 364, 0, len(blob)), 'addon header')
-    name, body = JOB.encode() + b'\0', display_service()
+    name, body = JOB.encode() + b'\0', display_service(timing_test)
     check(len(name) <= 160 and name not in blob, 'job path')
     compressed = zlib.compress(body, 9)
     record = struct.pack('<IIQQ', len(name), 0o644, len(body), len(compressed))
@@ -72,7 +73,7 @@ def add_service(blob):
     return struct.pack('<8sIIQ', magic, count + 1, flags, total + len(record)) + blob[24:] + record
 
 
-def menu_from(old):
+def menu_from(old, timing_test=False):
     check(sha(old) == R10_MENU, 'source menu')
     before = tomllib.loads(old.decode())
     base = before['entry'][0]
@@ -84,9 +85,17 @@ def menu_from(old):
                'exec-env=WindowServer:CA_DISABLE_FRAMEBUFFER_COMPRESSION=1,CA_FORCE_FP16_FRAMEBUFFER=1'}
     check(require <= set(args), 'graphics path')
     menu = 'version = 1\n[boot]\ntimeout = 3\ndefault = "xnu"\n[kits]\nautoload = false\n'
-    for key, title, tag in [('xnu', 'M16.1 Desktop - keep display awake', ON),
-                            ('control', 'M16.1 Control - normal display idle policy', OFF)]:
+    entries = [('xnu', 'M16.1 Desktop - keep display awake', ON),
+               ('control', 'M16.1 Control - normal display idle policy', OFF)]
+    if timing_test:
+        entries = [('xnu', 'M16.2 A - desktop timing 60 Hz', 'X710M162'),
+                   ('control', 'M16.2 B - desktop timing 120 Hz', 'X710M162C')]
+    for key, title, tag in entries:
         tokens = args[:-2] + ['log-power=1', 'build-tag=' + tag, args[-1]]
+        if timing_test:
+            # Keep the software rate in the diagnostic log's final 80 bytes.
+            tokens.remove('vsync=120')
+            tokens.insert(-2, 'vsync=60' if key == 'xnu' else 'vsync=120')
         line = ' '.join(tokens)
         keys = {a.split('=')[0] for a in tokens}
         check(len(line.encode('ascii')) < 1000 and len(tokens) == len(keys), 'argument bounds')
@@ -149,7 +158,7 @@ def files(root):
     return {f.relative_to(root).as_posix(): sha(f.read_bytes()) for f in root.rglob('*') if f.is_file()}
 
 
-def build(source, tiano, dest):
+def build(source, tiano, dest, timing_test=False):
     boot = source.read_bytes()
     check(sha(boot) == R10 and sha(tiano.read_bytes()) == TIANO, 'input digest')
     header, shim, packed, dtb = unpack_boot(boot)
@@ -168,11 +177,11 @@ def build(source, tiano, dest):
         directory = root / 'EFI/UniXNU'
         payload = directory / 'Payloads'
         before = files(root)
-        menu = menu_from((directory/'unixnu.toml').read_bytes())
+        menu = menu_from((directory/'unixnu.toml').read_bytes(), timing_test)
         (dest/'menu.toml').write_bytes(menu)
         (directory/'unixnu.toml').write_bytes(menu)
         addon = payload / ADDON
-        addon.write_bytes(add_service(addon.read_bytes()))
+        addon.write_bytes(add_service(addon.read_bytes(), timing_test))
         # Replace the scratch FAT entirely. mcopy -o leaves the old compressed
         # addon and stale boot arguments in unallocated clusters.
         for path in root.rglob('*'):
@@ -207,7 +216,7 @@ def build(source, tiano, dest):
         stream = gzip.compress(raw, compresslevel=6, mtime=0) + dtb
         h = bytearray(header)
         struct.pack_into('<I', h, 8, len(stream))
-        img = dest / IMAGE
+        img = dest / (IMAGE.replace('M16.1-display', 'M16.2-timing-test') if timing_test else IMAGE)
         img.write_bytes(bytes(h) + pad(stream, 4096))
         h2, s2, p2, d2 = unpack_boot(img.read_bytes())
         check(h2[:8]+h2[12:] == header[:8]+header[12:] and s2[:16]+s2[24:] == shim[:16]+shim[24:]
@@ -216,18 +225,19 @@ def build(source, tiano, dest):
             i, chunk = item
             check(convert(tiano, chunk, False) == chunk_at(i), f'final chunk {i}')
         list(pool.map(verify, enumerate(split_chunks(p2))))
-    info = dict(version='M16.1', base_commit=ORIGIN, source_boot_sha256=R10, boot_image=IMAGE,
+    info = dict(version='M16.2' if timing_test else 'M16.1', base_commit=ORIGIN, source_boot_sha256=R10, boot_image=img.name,
                 boot_bytes=img.stat().st_size, boot_sha256=sha(img.read_bytes()), dtb_sha256=sha(dtb),
                 fat_sha256=sha(fat.read_bytes()), menu_sha256=sha(menu), payload=files(payload),
                 chunks_verified=COUNT, changed_chunks=sum(a != b for a,b in zip(original,chunks)),
                 default_args=tomllib.loads(menu.decode())['entry'][0]['args'], hardware_tested=False)
     (dest/'manifest.json').write_text(json.dumps(info, indent=2)+'\n')
-    print('PASS M16.1 256/256', info['boot_sha256'], info['boot_bytes'])
+    print('PASS 256/256', info['version'], info['boot_sha256'], info['boot_bytes'])
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ('source', 'tiano', 'dest'):
         parser.add_argument(arg, type=Path)
+    parser.add_argument('--timing-test', action='store_true', help='M16.2 software cadence comparison')
     options = parser.parse_args()
-    build(options.source, options.tiano, options.dest)
+    build(options.source, options.tiano, options.dest, options.timing_test)
