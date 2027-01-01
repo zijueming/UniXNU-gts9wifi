@@ -100,7 +100,7 @@ def band_report(rows, tag):
     return result
 
 
-COMBINED_TAGS = ('X710M164','X710M165')
+COMBINED_TAGS = ('X710M164','X710M165','X710M166')
 IO_TAGS = ('X710IOP','X710IOI','X710IOE')
 TOUCH = ('pending','map-failed','clock-gated','wrong-pinmux','wrong-protocol','timing-missing',
          'engine-busy','ready-for-id','transfer-failed','invalid-id','id-read','id-mismatch',
@@ -130,6 +130,36 @@ def gate_report(line):
     late=sample(values[8:])
     require(stage!=1 or late is None,'premature late observation')
     return dict(stage=('pending','initial','transfer-threshold','timeout')[stage],early=early,late=late)
+
+
+def board_report(line, late):
+    tokens=line.split()
+    require(len(tokens)==8 and all(x.isascii() and x.isdigit() and len(x)<=4 for x in tokens),
+            'bad board report')
+    db,found,valid,outputs,levels,hw,t,w=map(int,tokens)
+    require(1<=db<=5 and 0<=found<1024 and (db==5 or not found) and valid in (0,1) and
+            outputs<512 and levels<512 and hw<4 and (valid or not (outputs or levels or hw)),
+            'invalid inventory')
+    pins=(44,45,25,80,81,82,94,95,96)
+    names=('ldob12','ldob14','ldob15','smpg2','smpe4','smpg6','smpg4','smpg5','ldoe1','ldoe3')
+    why=('unknown','rail-not-listed','missing-vote','clock-off','pin-mux','output-enabled',
+         'domain-off','enable-or-reset','line-low')
+    def selected(mask,items):
+        return [item for i,item in enumerate(items) if mask&(1<<i)]
+    expected_t=expected_w=1
+    if db==5 and late and valid:
+        expected_t=sum(bit for bit,missing in ((2,found&3!=3),(4,late['touch_votes']!=31),
+            (8,late['touch_clock_off']),(16,late['mux_44_45']!=[1,1]),(32,outputs&7),(256,levels&3!=3)) if missing)
+        expected_w=sum(bit for bit,missing in ((2,found&0x37c!=0x37c),(4,late['wifi_votes']!=63),
+            (8,late['wifi_clock_off']),(64,late['wifi_domains']!=3),(128,late['wifi_pins']&9!=9)) if missing)
+    require((t,w)==(expected_t,expected_w),'inconsistent board blockers')
+    return dict(database=('none','map-error','allocation-error','invalid','alias','parsed')[db],
+                resources=selected(found,names) if db==5 else None,
+                gpio_outputs=selected(outputs,pins) if valid else None,
+                gpio_inputs_high=selected(levels,pins) if valid else None,
+                hw_gating=selected(hw,('M_AHB','S_AHB')) if valid else None,
+                touch_blockers=selected(t,why),wifi_blockers=selected(w,why),
+                rails_enabled_verified=False)
 
 
 def io_report(rows, tag, args):
@@ -168,8 +198,13 @@ def io_report(rows, tag, args):
                 bt_enable=(r['wifi_pins']>>1)&1 if sample else None,shared_control=(r['wifi_pins']>>2)&1 if sample else None,
                 mux_76_79=[(mux>>(4*i))&15 for i in range(4)] if sample else None,hci_verified=False)
         if separator:
-            require(tag=='X710M165' and v2,'unexpected gate sample')
-            r['gates']=gate_report(gates)
+            require(tag in ('X710M165','X710M166') and v2,'unexpected gate sample')
+            values,suffix,board=gates.partition(' board1 ')
+            r['gates']=gate_report(values)
+            complete=r['gates']['stage']!='initial'
+            require(bool(suffix)==(tag=='X710M166' and complete),'unexpected or missing board sample')
+            if suffix:
+                r['board']=board_report(board,r['gates']['late'])
         pci = r['pci_dword']
         valid_vendor = (pci & 65535) not in (0,65535)
         expected_state = 9 if pci==0x110317cb else 8 if valid_vendor else 7
@@ -236,7 +271,7 @@ def analyze(data, menu):
         require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1','xi=1'}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        paired=summary['tag']=='X710M165'
+        paired=summary['tag'] in ('X710M165','X710M166')
         prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
         if paired:

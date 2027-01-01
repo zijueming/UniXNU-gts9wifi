@@ -3,6 +3,7 @@
 // routing. No donor SPI, PCI configuration writes, BAR access or DMA.
 #include "X710Io.h"
 #include "GeniI2c.h"
+#include "X710Resources.h"
 #ifndef X710_HOST
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -239,6 +240,39 @@ static GateSample gates(const volatile uint32_t *gcc,const volatile uint32_t *tl
     }
     return {qup,votes&63u,mux,obs.tOff,obs.wOff,obs.gdsc,pins,1};
 }
+constexpr unsigned BoardCheck=1u<<25;
+static void inventory(Board &board) {
+    // Same reserved command database read by GpuPowerProbe on this board.
+    // Use aligned device reads and a private snapshot. Never access the RSC.
+    constexpr unsigned bytes=0x20000;
+    Window db;
+    if(!db.open(0x81c60000,bytes)){board.db=DbMap;return;}
+    auto words=static_cast<uint32_t *>(IOMallocData(bytes));
+    if(!words){board.db=DbMemory;return;}
+    for(unsigned i=0;i<bytes/4;++i)words[i]=db.p[i];
+    resources(board,reinterpret_cast<const uint8_t *>(words),bytes);
+    IOFreeData(words,bytes);
+}
+static void inspectBoard(Board &b,const GateSample &s,const volatile uint32_t *gcc,
+                         const volatile uint32_t *tlmm) {
+    inventory(b);
+    // SDA, SCL, IRQ, WLAN_EN, BT_EN, SW_CTRL, PERST, CLKREQ, WAKE.
+    constexpr unsigned lines[]={44,45,25,80,81,82,94,95,96};
+    unsigned outputs=0,levels=0;
+    for(unsigned i=0;i<9;++i) {
+        const unsigned cfg=tlmm[lines[i]*0x400],io=tlmm[lines[i]*0x400+1];
+        if(cfg==0xffffffffu || io==0xffffffffu){evaluate(b,{});return;}
+        outputs|=((cfg>>9)&1u)<<i;
+        levels|=(io&1u)<<i;
+    }
+    // The AHB branches can report CLK_OFF while idle under HW_CTL.
+    const unsigned master=gcc[0x2327c/4],slave=gcc[0x23280/4];
+    if(master!=0xffffffffu && slave!=0xffffffffu) {
+        b.valid=1;b.levels=levels;b.outputs=outputs;
+        b.hwGated=((master>>1)&1u)|(slave&2u);
+    }
+    evaluate(b,s);
+}
 static void worker(void *arg,wait_result_t) {
     const unsigned opts=unsigned(reinterpret_cast<uintptr_t>(arg));
     Report r={};
@@ -266,6 +300,7 @@ static void worker(void *arg,wait_result_t) {
             for(unsigned i=0;i<150 && native_legacy_transfer_calls<200;++i)IOSleep(500);
             r.gateStage=native_legacy_transfer_calls>=200?2:3;
             r.late=gates(gcc.p,tlmm.p);
+            if(opts&BoardCheck)inspectBoard(r.board,r.late,gcc.p,tlmm.p);
         }
     }
     for(unsigned n=0;n<4;++n){if(publish(r))break;IOSleep(1);}
@@ -279,10 +314,11 @@ static unsigned options() {
     const char *names[]={"touch","wifi","bluetooth","swipe","touch-hid"};
     for(auto name:names)if(PE_parse_boot_argn(name,&conflict,sizeof conflict))return 0;
     if(PE_parse_boot_argn("xb",&conflict,sizeof conflict)) {
-        if(mode!=Observe || (strcmp(tag,"X710M164") && strcmp(tag,"X710M165")) || conflict!=1)return 0;
+        if(mode!=Observe || (strcmp(tag,"X710M164") && strcmp(tag,"X710M165") && strcmp(tag,"X710M166")) || conflict!=1)return 0;
         unsigned dpu=2,half=0;
         if(!PE_parse_boot_argn("dpu-scanout",&dpu,sizeof dpu) || dpu ||
            !PE_parse_boot_argn("fb-half",&half,sizeof half) || half!=2)return 0;
+        if(!strcmp(tag,"X710M166"))return Observe|Recheck|BoardCheck;
         return !strcmp(tag,"X710M165")?Observe|Recheck:unsigned(Observe);
     }
     if(mode==Observe && !strcmp(tag,"X710IOP"))return mode;
@@ -320,5 +356,11 @@ extern "C" unsigned x710_io_report(char *row,unsigned cap) {
         " gates1 %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
         r.gateStage,a.valid,a.touchVotes,a.wifiVotes,a.mux,a.tOff,a.wOff,a.domains,a.pins,
         b.valid,b.touchVotes,b.wifiVotes,b.mux,b.tOff,b.wOff,b.domains,b.pins);
-    return m>0 && unsigned(m)<cap-unsigned(n)?unsigned(n)+unsigned(m):0;
+    if(m<=0 || unsigned(m)>=cap-unsigned(n))return 0;
+    const unsigned pos=unsigned(n)+unsigned(m);
+    const auto &d=r.board;
+    if(!d.db)return pos;
+    const int k=snprintf(row+pos,cap-pos," board1 %u %u %u %u %u %u %u %u",
+        d.db,d.found,d.valid,d.outputs,d.levels,d.hwGated,d.touchBlock,d.wifiBlock);
+    return k>0 && unsigned(k)<cap-pos?pos+unsigned(k):0;
 }

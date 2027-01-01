@@ -63,7 +63,11 @@ static inline unsigned normal(unsigned v,unsigned maximum) {
 struct GateSample {
     unsigned touchVotes,wifiVotes,mux,tOff,wOff,domains,pins,valid;
 };
+struct Board {
+    unsigned db,found,valid,outputs,levels,hwGated,touchBlock,wifiBlock;
+};
 struct Report {
+    Board board;
     unsigned mode,t,w,tOff,wOff,gdsc,pins,irq,protocol,devId,pcie,link,reason;
     unsigned batches,presses,moves,releases,peak,other,quadrant;
     unsigned btSample,btClockOff,btMux;

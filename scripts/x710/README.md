@@ -60,3 +60,40 @@ The analyzer returns io.last and io.snapshots for these tags. A null last result
 - [Linux ath11k PCI hardware identification](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/ath/ath11k/pci.c)
 - [FTS1BA90A event format differences on SM-X710](https://kernelthread.org/series/20261108-b4-s6sy761-fts1ba90a-2ac94a78de25?v=2)
 - [Linux S6SY761 command and event definitions](https://github.com/torvalds/linux/blob/master/drivers/input/touchscreen/s6sy761.c)
+
+## M16.6 board inventory
+
+Use `--io-stage <stage> --paired --board` only with a kernel built from this
+branch. For staging, pass `bands=True, io_probe=True, paired=True, board=True`
+to `menu_from`. The first entry is X710M166, the second is X710M165.
+Both use the M16.5 paired conversion, producer wait and readback checks.
+Existing image menus remain byte-identical with the new flag omitted.
+This profile does not program the Samsung display or activate radios or HID.
+
+Only X710M166 appends `board1` to the final gates report. It reads the reserved
+command database in aligned words, calls the existing QcomRpmh parser on
+a private snapshot, and reports resource presence, pin direction, input
+levels, hardware gating and missing prerequisites. This is a name lookup,
+not an indication of measured rail voltage or permission to change power.
+GPIO order is SDA, SCL, IRQ, WLAN_EN, BT_EN, SW_CTRL, PERST, CLKREQ, WAKE.
+Input levels are raw, independent of the output latch. Hardware gating on
+the two AHB branches may explain an idle clock-off bit. Preserve the strict
+GENI and PCIe checks until the controller owner can confirm power and clocks.
+
+The resource order is ldob12, ldob14, ldob15, smpg2, smpe4, smpg6, smpg4,
+smpg5, ldoe1, ldoe3. Samsung's WLAN supply property for the PMU is empty.
+Mainline lists S5G, which is tracked as a candidate only. Treat smpg4,
+ldoe1 and ldoe3 as shared with storage, and ldob15, smpe4, smpg6, smpg4
+as shared with Bluetooth. Ordinary enable or reset operations from the donor
+board do not account for these users.
+
+The identifier acquisition template in X710Resources.h currently has a
+host-only owner. Its simulated clock and mux acquisition calls the existing
+GENI identification path, tests cleanup and never supplies a real hardware
+ID. A live integration must provide serialized ownership, confirmed rails,
+clock readiness, an idle I²C engine and reversible pin configuration.
+Do not treat zero blockers as an authorization to write the controller.
+
+References include [SM8550 pin control](https://github.com/torvalds/linux/blob/master/drivers/pinctrl/qcom/pinctrl-sm8550.c),
+[SM8550 clocks](https://github.com/torvalds/linux/blob/master/drivers/clk/qcom/gcc-sm8550.c)
+and [gts9wifi power supplies](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts).

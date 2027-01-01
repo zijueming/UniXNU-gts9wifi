@@ -1281,7 +1281,7 @@ sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', '
 if USE_UPSTREAM_QCOM_DEVAUTH:
     sources += [KITS / 'QcomDevAuth.cpp']
 if MACOS:
-    sources += [KITS / 'X710Io.h', KITS / 'X710IoProbe.cpp']
+    sources += [KITS / 'X710Io.h', KITS / 'X710Resources.h', KITS / 'X710IoProbe.cpp']
 sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore.h', 'WifiAwdlIoucRing.h', 'WifiLogExport.h')]
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']

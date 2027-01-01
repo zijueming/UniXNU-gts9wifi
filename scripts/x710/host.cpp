@@ -22,6 +22,8 @@ struct IODeviceMemory {
 extern void thread_deallocate(thread_t);
 extern int kernel_thread_start(void (*)(void *,wait_result_t),void *,thread_t *);
 extern void IODelay(unsigned);
+extern void *IOMallocData(unsigned long);
+extern void IOFreeData(void *,unsigned long);
 extern void IOSleep(unsigned);
 extern bool PE_parse_boot_argn(const char *,void *,unsigned);
 extern void absolutetime_to_nanoseconds(uint64_t,uint64_t *);
@@ -31,6 +33,7 @@ extern "C" int strcmp(const char *,const char *);
 extern "C" int snprintf(char *,unsigned long,const char *,...) __attribute__((format(printf,3,4)));
 #else
 #include <cassert>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -43,7 +46,11 @@ static int prepareModel(GeniI2c *,const GeniIo *,uint8_t,uint32_t *);
 #undef geni_i2c_prepare
 using namespace x710io;
 extern "C" {volatile uint32_t native_legacy_transfer_calls=2;}
-static unsigned xi,ti,failAt,clockTicks,threadCount,opens[5],maps,prepares;
+static unsigned xi,ti,failAt,clockTicks,threadCount,opens[6],maps,prepares;
+static uint32_t commandDb[0x20000/4];
+static bool noMemory;
+void *IOMallocData(unsigned long bytes){return noMemory?nullptr:malloc(bytes);}
+void IOFreeData(void *p,unsigned long){free(p);}
 static const char *buildTag,*conflict;
 static uint32_t gccRegs[0x70000/4],pins[0x64000/4],root[0x2000/4],cfg[1024],se[0x4000/4];
 static IODeviceMemory mem;
@@ -56,8 +63,8 @@ IOMemoryMap *IODeviceMemory::map(unsigned){++maps;return new IOMemoryMap(window)
 IODeviceMemory *IODeviceMemory::withRange(uint64_t a,unsigned n) {
     struct Range {uint64_t base;uint32_t *p;unsigned bytes;};
     static const Range windows[]={{0x100000,gccRegs,sizeof gccRegs},{0xf100000,pins,sizeof pins},
-        {0x60000000,root,sizeof root},{cfgBase,cfg,sizeof cfg},{0xa90000,se,sizeof se}};
-    for(unsigned i=0;i<5;i++)if(a==windows[i].base) {
+        {0x60000000,root,sizeof root},{cfgBase,cfg,sizeof cfg},{0xa90000,se,sizeof se},{0x81c60000,commandDb,sizeof commandDb}};
+    for(unsigned i=0;i<6;i++)if(a==windows[i].base) {
         assert(n==windows[i].bytes);
         ++opens[i];
         if(failAt==a)return nullptr;
@@ -183,7 +190,110 @@ static void run(unsigned t,unsigned w,bool print=false) {
     assert(!strncmp(text,line,strlen(line)) && text[strlen(line)]=='\n');
     if(print)fputs(text,stdout);
 }
+static void mockDatabase() {
+    memset(commandDb,0,sizeof commandDb);
+    commandDb[0]=1;commandDb[1]=QCOM_CMD_DB_MAGIC;
+    commandDb[2]=4;commandDb[3]=(10u<<16)|240;
+    const char names[][8]={"ldob12","ldob14","ldob15","smpg2","smpe4","smpg6","smpg4","smpg5","ldoe1","ldoe3"};
+    for(unsigned i=0;i<10;++i) {
+        auto row=commandDb+36+6*i;
+        memcpy(row,names[i],8);
+        row[4]=0x40000+256*i;
+    }
+}
+static void boardSetup() {
+    reset();buildTag="X710M166";conflict="xb";
+    native_legacy_transfer_calls=200;
+    mockDatabase();
+    gccRegs[0x23280/4]=offBit|2;gccRegs[0x184e4/4]=offBit;
+    for(auto o:{0x6b020,0x6b02c,0x6b038,0x6b03c,0x6b048,0x6b01c})gccRegs[o/4]=offBit;
+    gccRegs[0x6b004/4]=gccRegs[0x6c000/4]=0;
+    pins[44*0x400]=pins[45*0x400]=0;
+    pins[80*0x400+1]=pins[94*0x400+1]=0;
+    pins[96*0x400+1]=1;
+}
+struct BusOwner {
+    unsigned stop,clocks=0,mux=0,reads=0;
+    bool exclusive(){return stop!=1;}
+    bool powerConfirmed(unsigned mask){assert(mask==3);return stop!=2;}
+    bool getClocks(unsigned mask) {
+        assert(mask==0x43c0000u && !(gccRegs[0x52008/4]&mask));
+        if(stop==3)return false;
+        gccRegs[0x52008/4]|=mask;
+        gccRegs[0x23280/4]=2;gccRegs[0x184e4/4]=0;
+        clocks=1;return true;
+    }
+    bool i2cIdle(){
+        assert(clocks);
+        return stop!=4 && ((se[GENI_FW_REVISION/4]>>8)&255)==GENI_PROTO_I2C && quiet(se);
+    }
+    bool getPins(unsigned a,unsigned b,unsigned f){
+        assert(clocks && a==44 && b==45 && f==1);
+        if(stop==5)return false;
+        assert(!pins[44*0x400] && !pins[45*0x400]);
+        pins[44*0x400]=pins[45*0x400]=4;
+        mux=1;return true;
+    }
+    bool linesHigh(){assert(mux);return stop!=6;}
+    unsigned readStmId(){
+        assert(mux && clocks);++reads;
+        Report r={};r.mode=Identify;
+        if(stop==7)sim=InvalidId;
+        touch(r,gccRegs,pins,0);
+        return r.t==TIdentified?r.devId:0;
+    }
+    bool putPins(){
+        assert(mux && clocks);mux=0;
+        pins[44*0x400]=pins[45*0x400]=0;
+        return stop!=8;
+    }
+    bool putClocks(){
+        assert(!mux && clocks);clocks=0;
+        gccRegs[0x52008/4]&=~qupVotes;
+        gccRegs[0x23280/4]=offBit|2;gccRegs[0x184e4/4]=offBit;
+        return stop!=9;
+    }
+};
+static void boardTests() {
+    const BusResult expect[]={Identified,Denied,Denied,ClockFailed,BusFailed,PinFailed,BusFailed,IdFailed,RestoreFailed,RestoreFailed};
+    for(unsigned i=0;i<10;++i) {
+        boardSetup();
+        gccRegs[0x52008/4]=0x81; // unrelated owners
+        BusOwner owner{i};
+        unsigned id=0xffff;
+        assert(identifyOnce(owner,id)==expect[i] && id==(i?0u:0x1234u));
+        assert(!owner.clocks && !owner.mux && owner.reads==unsigned(!i || i>=7));
+        assert(gccRegs[0x52008/4]==0x81 && !pins[44*0x400] && !pins[45*0x400]);
+        assert(prepares==owner.reads && !maps);
+    }
+    for(Sim fault:{Stuck,Nack,InvalidId}) {
+        boardSetup();sim=fault;
+        BusOwner bus{0};unsigned id=0xffff;
+        assert(identifyOnce(bus,id)==IdFailed && !id && !bus.mux && !bus.clocks);
+        assert(!gccRegs[0x52008/4] && !pins[44*0x400] && !pins[45*0x400] && !maps);
+    }
+    boardSetup();
+    static uint32_t originalGcc[sizeof gccRegs/4],originalPins[sizeof pins/4];
+    memcpy(originalGcc,gccRegs,sizeof gccRegs);memcpy(originalPins,pins,sizeof pins);
+    run(TClock,WPower,true);
+    assert(!memcmp(originalGcc,gccRegs,sizeof gccRegs) && !memcmp(originalPins,pins,sizeof pins));
+    const auto &b=latest.board;
+    assert(b.db==DbParsed && b.found==1023 && b.valid && b.hwGated==2);
+    assert(b.touchBlock==(NoVote|BranchOff|PinMux|LinesLow) && b.wifiBlock==(NoVote|BranchOff|DomainOff|ResetOrEnable));
+    assert(!opens[2] && !opens[3] && !opens[4] && opens[5]==1 && !prepares);
+    boardSetup();failAt=0x81c60000;run(TClock,WPower);assert(b.db==DbMap && b.wifiBlock==Unknown);
+    boardSetup();noMemory=true;run(TClock,WPower);assert(b.db==DbMemory);noMemory=false;
+    boardSetup();commandDb[1]=0;run(TClock,WPower);assert(b.db==DbInvalid && !b.found);
+    boardSetup();commandDb[46]=commandDb[40];run(TClock,WPower);assert(b.db==DbAlias && !b.found);
+    boardSetup();commandDb[36+6*5]=0;run(TClock,WPower);assert(b.db==DbParsed && (b.wifiBlock&MissingRail));
+    boardSetup();pins[95*0x400]=0xffffffffu;run(TClock,WPower);assert(!b.valid && b.touchBlock==Unknown);
+    boardSetup();pins[45*0x400]=512;run(TClock,WPower);assert(b.touchBlock&LineDriven);
+    boardSetup();buildTag="X710M165";run(TClock,WPower);assert(!opens[5] && !b.db);
+    boardSetup();buildTag="X710M166X";x710_io_start();assert(!started);
+    puts("PASS STM ownership/rollback model, read-only QCA6490 resource inventory and invalid inputs");
+}
 int main() {
+    boardTests();
     reset(0);x710_io_start();assert(!started);
     reset();buildTag="X710M163A";x710_io_start();assert(!started);
     reset(3);ti=0;x710_io_start();assert(!started);

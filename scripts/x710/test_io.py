@@ -35,11 +35,12 @@ def exercise(out,tmp):
     run('clang++','-std=c++17',*flags,*arch,'-fno-exceptions','-fno-rtti','-DTARGET_OBJECT',
         '-c',HERE/'host.cpp','-o','probe.o')
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'GeniI2c.c','-o','geni-arm.o')
+    run('clang','-std=c11',*flags,*arch,'-c',PKG/'QcomRpmh.c','-o','rpmh-arm.o')
     obj=(tmp/'probe.o').read_bytes()
-    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 '))
+    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board1 '))
     assert b'__mod_init_func' not in obj
     print('PASS arm64e Mach-O with mock XNU declarations, real GENI C object')
-    print(run('llvm-size','probe.o','geni-arm.o').strip())
+    print(run('llvm-size','probe.o','geni-arm.o','rpmh-arm.o').strip())
     boot=(PKG/'BootLog.c').read_text()
     put=extract(boot,'static size_t put(char *out','// The kernel')
     append=extract(boot,'    if (&x710_io_report)', '    // Append complete records after existing groups')
@@ -48,12 +49,15 @@ def exercise(out,tmp):
         'size_t append_snapshot(char *boot_log_buffer,size_t LogBlock){\n'
         '  const unsigned LogSlotBlocks=1;\n  size_t text=0;\n'+append+'  return text;\n}\n')
     run('gcc','-std=c11',*flags,*san,'-c',PKG/'GeniI2c.c','-o','geni.o')
+    run('gcc','-std=c11',*flags,*san,'-c',PKG/'QcomRpmh.c','-o','rpmh.o')
     run('gcc','-std=gnu11',*flags,*san,'-c','record.c','-o','record.o')
-    run('g++','-std=c++17',*flags,*san,'-no-pie',HERE/'host.cpp','geni.o','record.o','-o','host')
+    run('g++','-std=c++17',*flags,*san,'-no-pie',HERE/'host.cpp','geni.o','rpmh.o','record.o','-o','host')
     result=run('./host')
-    print(result.strip().splitlines()[-1])
+    for line in result.splitlines():
+        if line.startswith('PASS'):print(line)
     samples=[r for r in result.splitlines() if r.startswith('[x710 io2]')]
-    assert len(samples)==5 and " gates1 " in samples[0]
+    assert len(samples)==6 and " board1 " in samples[0] and " gates1 " in samples[1]
+    (out/'board-simulated.txt').write_text(samples.pop(0)+'\n')
     (out/'simulated.txt').write_text('\n'.join(samples)+'\n')
     return samples[1:],samples[0]
 
@@ -110,6 +114,30 @@ def menus(old,rows,observed,out):
         require_error(lambda:replay(bad))
     assert analyze.analyze(capture(control,rows[0]+'\n[display xs1] 10 4 3 1 0\n'),profile)['menu_id']=='control'
     print('PASS M16.5 paired profile, M16.4 control and I/O compatibility')
+    require_error(lambda:build.menu_from(old,bands=True,io_probe=True,board=True))
+    selected=build.menu_from(old,bands=True,io_probe=True,paired=True,board=True)
+    (out/'board.toml').write_bytes(selected)
+    layout=tomllib.loads(selected.decode())
+    current,baseline5=layout['entry'][:2]
+    assert current['args']==primary['args'].replace('X710M165','X710M166')
+    assert baseline5['args']==primary['args'] and layout['entry'][2:]==profile['entry'][2:]
+    verify.service_test(build.display_service(bands=True,io_probe=True,paired=True,board=True),
+                        [current['args'],baseline5['args'],control['args']],True)
+    row=(out/'board-simulated.txt').read_text()
+    def parse_board(line):
+        return analyze.analyze(capture(current,line),layout)['io']['last']['board']
+    record=parse_board(row)
+    assert record['database']=='parsed' and len(record['resources'])==10 and record['hw_gating']==['S_AHB']
+    assert record['touch_blockers']==['missing-vote','clock-off','pin-mux','line-low']
+    assert record['wifi_blockers']==['missing-vote','clock-off','domain-off','enable-or-reset']
+    require_error(lambda:parse_board(row.split(' board1')[0]))
+    require_error(lambda:parse_board(row.replace('board1 5 1023','board1 5 1024')))
+    require_error(lambda:parse_board(row.rsplit(' ',1)[0]+' 0'))
+    require_error(lambda:analyze.analyze(capture(primary,row),profile))
+    assert analyze.board_report('2 0 0 0 0 0 1 1',None)['resources'] is None
+    blocked=row.replace('board1 5 1023','board1 5 895')
+    assert 'smpg5' not in parse_board(blocked)['resources']
+    print('PASS M16.6 SHLOG inventory and independent validation of blocker masks')
     upper=tomllib.loads(menu(65534).decode())
     assert max(len(e.get('args','')) for e in upper['entry'])<1000
     full=tomllib.loads(menu(0x1234).decode())
