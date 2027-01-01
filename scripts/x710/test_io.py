@@ -187,23 +187,46 @@ def menus(old,rows,observed,out):
     inp=build.menu_from(old,input_trial=True,**opts)
     (out/'input.toml').write_bytes(inp)
     trial=tomllib.loads(inp.decode())
-    assert trial['entry'][0]==current and trial['entry'][2:]==layout['entry'][2:]
+    assert trial['entry'][0]==current and trial['entry'][3:]==layout['entry'][2:]
     active=trial['entry'][1]
-    assert active['args']==current['args'].replace('X710M166','X710M167').replace('xi=1','xi=4')
+    assert active['args']==current['args'].replace('X710M166','X710M168').replace('xi=1','xi=5')
+    chip=trial['entry'][2]
+    assert chip['id']=='chip' and chip['args']==active['args'].replace('xi=5','xi=6')
     assert len(active['args'].encode())==995 and trial['boot']['default']=='xnu'
     service=build.display_service(input_trial=True,**opts)
     verify.service_test(service,[current['args'],active['args'],baseline5['args']],True)
+    def current_report(line,item=active):
+        return analyze.analyze(capture(item,line),trial)['input_trial']
+    wire='[x710 input2] 17 path=2 err=0 proto=0 hid=31 busy=0 cleanup=0'
+    assert current_report(wire)['shortcut_submitted'] and current_report(wire)['path']=='gpio-i2c'
+    assert current_report(wire.replace('17 path','28 path').replace('hid=31','hid=0'),chip)['last']=='identified'
+    for bad in (wire.replace('err=0','err=9'),wire.replace('17 path','28 path'),wire.replace('path=2','path=5'),
+                wire.replace('hid=31','hid=64'),wire.replace('proto=0','proto=2'),'[x710 input1] 17'):
+        require_error(lambda:current_report(bad))
+    require_error(lambda:current_report(wire,chip))
+    for code,name in [(29,'wire-engine-busy'),(31,'wire-lines-low'),(32,'wire-id-failure'),(35,'wire-read-failure'),(37,'event-received')]:
+        assert current_report(wire.replace('17 path',str(code)+' path').replace('hid=31','hid=0'))['last']==name
+    prior=dict(active,args=active['args'].replace('X710M168','X710M167').replace('xi=5','xi=4'))
+    legacy=dict(trial,entry=[current,prior,*trial['entry'][3:]])
     def trial_report(line):
-        return analyze.analyze(capture(active,line),trial)['input_trial']
+        return analyze.analyze(capture(prior,line),legacy)['input_trial']
     assert trial_report('')['last']=='missing'
     assert trial_report('[x710 input1] 10')['last']=='lines-low'
     assert trial_report('[x710 input1] 16')['last']=='calibrate'
     assert trial_report('[x710 input1] 17')==dict(last='active',stages=['active'],
                                                     desktop_response_verified=False,keyboard_verified=False)
-    require_error(lambda:trial_report('[x710 input1] 23'))
+    assert trial_report('[x710 input1] 7')['last']=='no-protocol'
+    for i,why in [(23,'revision-unreadable'),(25,'interface-unreadable'),(26,'fifo-disabled'),(27,'prepare-rejected')]:
+        assert trial_report(f'[x710 input1] {i}')['last']==why
+    for proto in (0,1,2,4,255):
+        detail=trial_report(f'[x710 input1] 24 proto={proto}')
+        assert detail['observed_protocol']==proto and detail['last']=='protocol-mismatch'
+    for bad in ('28','24','24 proto=3','24 proto=256','24 proto=00','24 proto=-1','26 proto=1','7 proto=0'):
+        require_error(lambda:trial_report('[x710 input1] '+bad))
+    print('PASS legacy stage 7 preserved, new GENI rejection codes and invalid protocol records')
     require_error(lambda:trial_report('[x710 input1] 17 2'))
     require_error(lambda:trial_report(row))
-    print('PASS M16.7 secondary entry, guarded status reporting, unchanged M16.6 default and no keystroke data')
+    print('PASS M16.8 identifier and input entries, guarded status reporting, unchanged M16.6 default and no keystroke data')
     upper=tomllib.loads(menu(65534).decode())
     assert max(len(e.get('args','')) for e in upper['entry'])<1000
     full=tomllib.loads(menu(0x1234).decode())

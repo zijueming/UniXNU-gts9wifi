@@ -289,27 +289,60 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    trial=summary['tag']=='X710M167'
+    current=summary['tag']=='X710M168'
+    trial=current or summary['tag']=='X710M167'
+    route={}
+    if current:
+        require(summary['menu_id'] in ('control','chip'),'bad M16.8 menu id')
     if trial:
         names=('missing','waiting','no-display','map-error','no-board','in-use','no-clock','no-protocol',
                'no-timing','mux-failed','lines-low','busy','no-answer','wrong-chip','no-hid','no-scan',
-               'calibrate','active','read-failed','bad-frame','hid-failed','restore-failed','stopped')
+               'calibrate','active','read-failed','bad-frame','hid-failed','restore-failed','stopped',
+               'revision-unreadable','protocol-mismatch','interface-unreadable','fifo-disabled',
+               'prepare-rejected')
+        if current:
+            names+=('identified','wire-engine-busy','wire-pins-busy','wire-lines-low','wire-id-failure',
+                    'wire-wrong-chip','wire-scan-failure','wire-read-failure','wire-lost-owner','event-received')
+        observed_protocol=None
         stages=[]
         for row in rows:
             reports=[s for s in row.splitlines() if s.startswith('[x710 ')]
             require(len(reports)<=1,'multiple input records')
             if reports:
-                m=re.fullmatch(r'\[x710 input1\] ([1-9][0-9]?)',reports[0])
+                line=reports[0]
+                if current:
+                    detail=re.fullmatch(r'\[x710 input2\] ([1-9][0-9]?) path=([012]) err=([0-6]) proto=([0-9]{1,3}) hid=([0-9]{1,2}) busy=([0-9]{1,2}) cleanup=([01])',line)
+                    require(detail,'bad M16.8 status format')
+                    code,path,err,proto,flags,busy,cleanup=map(int,detail.groups())
+                    require(flags<=63 and busy<=63 and (code==24 or proto==0),'bad input details')
+                    require(summary['menu_id']!='chip' or (not flags and code not in (14,15,16,17,18,19,20,34,35,37)),'input during ID test')
+                    require(code!=28 or summary['menu_id']=='chip','unexpected ID-only stop')
+                    route=dict(path=('pending','geni-fifo','gpio-i2c')[path],
+                               wire_error=('ok','not-idle','timeout','contention','nack','ownership','invalid')[err],
+                               busy_mask=busy,cleanup_failed=bool(cleanup),hid_flags=flags,
+                               driver_loaded=bool(flags&1),pointer_started=bool(flags&2),shortcut_started=bool(flags&4),
+                               pointer_submitted=bool(flags&8),shortcut_submitted=bool(flags&16),shortcut_failed=bool(flags&32))
+                    line=f'[x710 input1] {code}'+(f' proto={proto}' if code==24 else '')
+                m=re.fullmatch(r'\[x710 input1\] ([1-9][0-9]?)(?: proto=(0|[1-9][0-9]{0,2}))?',line)
                 require(m and int(m[1])<len(names),'malformed input stage')
                 v=names[int(m[1])]
+                require((m[2] is not None)==(v=='protocol-mismatch'),'unexpected or missing protocol')
+                if m[2] is not None:
+                    proto=int(m[2])
+                    require(0<=proto<=255 and proto!=3 and observed_protocol in (None,proto),'invalid GENI protocol')
+                    observed_protocol=proto
                 if not stages or v!=stages[-1]:stages.append(v)
         summary['input_trial']=dict(stages=stages,last=stages[-1] if stages else 'missing',
                                     desktop_response_verified=False,keyboard_verified=False)
+        if current:summary['input_trial'].update(route)
+        if observed_protocol is not None:
+            summary['input_trial']['observed_protocol']=observed_protocol
     if summary['tag'] in COMBINED_TAGS or trial:
-        require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1','xi=4' if trial else 'xi=1'}<=set(choices[0]['args'].split()),
+        want=('xi=6' if summary['menu_id']=='chip' else 'xi=5') if current else ('xi=4' if trial else 'xi=1')
+        require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1',want}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        paired=summary['tag'] in ('X710M165','X710M166','X710M167')
+        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168')
         prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
         if paired:

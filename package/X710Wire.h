@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM-X710 only. GPIO44 = SDA, GPIO45 = SCL. An enabled output always
+// has a low latch. The GPIO inputs, not output latches, determine bus state.
+#pragma once
+namespace x710io { namespace trial {
+enum WireError : unsigned { WireOk,WireIdle,WireTimeout,WireConflict,WireNack,WireOwner,WireInvalid };
+struct TouchPads {
+    static constexpr unsigned oe=1u<<9, pull=(1u<<13)|3u;
+    volatile uint32_t *base=nullptr;
+    unsigned initial[2]={},now[2]={},latch[2]={},saved=0;
+    bool mayDrive[2]={};
+    static unsigned input(unsigned cfg) {return (cfg&~0x3ffu)|pull;}
+    volatile uint32_t *pin(unsigned i) const {return base+(44+i)*0x400;}
+    bool same(unsigned i) const {
+        auto p=pin(i);
+        return p[0]==now[i] && !(p[1]&2u) && !(p[2]&1u);
+    }
+    bool acquire(volatile uint32_t *pins,const unsigned *expected) {
+        base=pins;
+        for(unsigned i=0;i<2;i++) {
+            auto p=pin(i);
+            initial[i]=p[0];
+            unsigned io=p[1];
+            if(initial[i]!=expected[i] || (initial[i]&0x1a3cu) || io==~0u || (p[2]&1u))return false;
+            latch[i]=io&2u;
+        }
+        for(unsigned i=0;i<2;i++) {
+            auto p=pin(i);
+            if(p[0]!=initial[i] || (p[1]&2u)!=latch[i] || (p[2]&1u))return false;
+            now[i]=initial[i];++saved;
+            if(latch[i])p[1]=0;
+            if(!same(i))return false;
+            p[0]=input(initial[i]);
+            if(p[0]!=input(initial[i]))return false;
+            now[i]=input(initial[i]);
+            if(!same(i))return false;
+        }
+        IODelay(60);
+        return true;
+    }
+    bool drive(unsigned i,bool low) {
+        auto p=pin(i);
+        if(!same(i))return false;
+        const unsigned next=input(initial[i])|(low?oe:0);
+        if(now[i]!=next) {
+            if(low)mayDrive[i]=true;
+            p[0]=next;
+            if(p[0]!=next)return false;
+            now[i]=next;
+            mayDrive[i]=low;
+        }
+        return p[0]==next && !(p[1]&2u);
+    }
+    int level(unsigned i) const {
+        auto p=pin(i);const unsigned value=p[1];
+        return p[0]!=now[i] || value==~0u || (value&2u)?-1:int(value&1);
+    }
+    bool release() {
+        bool ok=true;
+        // Release both independently on every exit, including a failed acquisition.
+        for(unsigned i=0;i<saved;i++) {
+            auto p=pin(i);
+            if(mayDrive[i] && !(p[1]&2u) && !(p[2]&1u)) {
+                const unsigned actual=p[0];
+                // A posted OE write can take effect after an unsuccessful
+                // readback. Reconcile only the two levels we wrote ourselves.
+                if(actual==input(initial[i]) || actual==(input(initial[i])|oe))now[i]=actual;
+            }
+            if(p[0]!=now[i]){ok=false;continue;}
+            if(now[i]&oe) {
+                const unsigned released=now[i]&~oe;
+                for(unsigned retry=0;retry<3 && p[0]==now[i] && !(p[1]&2u);++retry) {
+                    p[0]=released;
+                    if(p[0]==released) {now[i]=released;break;}
+                    IODelay(1);
+                }
+                if(now[i]&oe)ok=false;
+            }
+            mayDrive[i]=(now[i]&oe)!=0;
+        }
+        return ok;
+    }
+    bool restore() {
+        bool ok=release();
+        while(saved) {
+            unsigned i=--saved;
+            auto p=pin(i);
+            if(!same(i) || (p[0]&oe)){ok=false;continue;}
+            p[0]=initial[i];
+            if(p[0]!=initial[i]){ok=false;continue;}
+            if(latch[i])p[1]=latch[i]; // OE still clear.
+            if((p[1]&2u)!=latch[i])ok=false;
+        }
+        return ok;
+    }
+};
+
+// Allow only chip ID, a single event, the rest of that batch and scan enable.
+// START, repeated START and STOP have distinct waveforms. On arbitration loss
+// just float both pins. No forced STOP, reset clocks or bus-clear pulses.
+template<class Pads> struct TouchWire {
+    Pads pins={};
+    WireError fault=WireOk;
+    uint64_t deadline=0;
+    void *owner=nullptr;
+    bool (*check)(void *)=nullptr;
+    bool cleanStop=false;
+    bool owns(){return (check && check(owner)) || fail(WireOwner);}
+    static constexpr unsigned data=0,clock=1;
+    bool fail(WireError f){fault=f;return false;}
+    bool set(unsigned i,bool low) {
+        if(!pins.drive(i,low))return fail(WireOwner);
+        if(low) {
+            IODelay(1);
+            if(pins.level(i)!=0)return fail(WireConflict);
+        }
+        return true;
+    }
+    bool idle() {
+        for(unsigned i=0;i<4;++i) {
+            if(pins.level(data)!=1 || pins.level(clock)!=1)return fail(WireIdle);
+            IODelay(10);
+        }
+        return true;
+    }
+    bool rise() {
+        if(!set(clock,false))return false;
+        for(unsigned n=0;n<250;++n) {
+            int v=pins.level(clock);
+            if(v<0)return fail(WireOwner);
+            if(v) {IODelay(4);return pins.level(clock)==1 || fail(WireConflict);}
+            IODelay(2);
+        }
+        return fail(WireTimeout);
+    }
+    bool start(bool repeated) {
+        if(repeated) {
+            if(!set(data,false))return false;
+            IODelay(5);
+            if(!rise())return false;
+        }
+        if(pins.level(data)!=1 || pins.level(clock)!=1)return fail(WireConflict);
+        if(!set(data,true))return false;
+        IODelay(5);
+        return set(clock,true);
+    }
+    bool stop() {
+        if(!set(data,true))return false;
+        IODelay(5);
+        if(!rise() || !set(data,false))return false;
+        IODelay(6);
+        return idle();
+    }
+    bool bit(bool low,bool checkHigh,unsigned &sample) {
+        if(!set(data,low))return false;
+        IODelay(5);
+        if(!rise())return false;
+        const int value=pins.level(data);
+        if(value<0)return fail(WireOwner);
+        if((checkHigh && !value) || (low && value))return fail(WireConflict);
+        sample=unsigned(value);
+        return set(clock,true);
+    }
+    bool send(unsigned v) {
+        if(!owns())return false;
+        unsigned sample=0;
+        for(unsigned mask=128;mask;mask>>=1)
+            if(!bit(!(v&mask),(v&mask)!=0,sample))return false;
+        if(!bit(false,false,sample))return false;
+        return !sample || fail(WireNack);
+    }
+    bool read(uint8_t &v,bool last) {
+        if(!owns())return false;
+        unsigned sample=0,b=0;
+        for(unsigned i=0;i<8;++i) {
+            if(!bit(false,false,sample))return false;
+            b=b*2u+sample;
+        }
+        if(!owns())return false;
+        const bool expired=millis()>=deadline;
+        if(!bit(!last && !expired,last || expired,sample))return false;
+        if(expired){cleanStop=true;return fail(WireTimeout);}
+        v=uint8_t(b);
+        return true;
+    }
+    bool transfer(unsigned cmd,uint8_t *out,unsigned n) {
+        fault=WireOk;cleanStop=false;
+        if(!((out && ((cmd==0x22 && n==5) || (cmd==0x60 && n==16) ||
+                   (cmd==0x61 && n && n<=496 && !(n%16)))) || (!out && !n && cmd==0xa0)))
+            return fail(WireInvalid);
+        deadline=millis()+12+(n+2)/3;
+        bool ok=owns() && idle() && start(false) && send(0x92) && send(cmd);
+        if(ok && out) {
+            ok=start(true) && send(0x93);
+            for(unsigned i=0;ok && i<n;++i)ok=read(out[i],i+1==n);
+        } else if(ok)ok=send(0) && send(1);
+        if(ok || fault==WireNack || cleanStop) {
+            const bool stopped=owns() && stop();
+            ok=ok && stopped;
+        }
+        if(!pins.release())return fail(WireOwner);
+        if(ok && millis()>=deadline)return fail(WireTimeout);
+        return ok;
+    }
+};
+}} // namespace x710io::trial

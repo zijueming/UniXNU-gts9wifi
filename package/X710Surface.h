@@ -21,21 +21,33 @@ struct Surface {
     unsigned rotation=0, pending=0, owner=10, count=0, sent=0;
     bool down=false,blocked=false,gesture=false;
     Finger start={},last={};
-    uint64_t since=0,activity=0;
+    uint64_t since=0,activity=0,firstCorner=0;
+    bool invalidFrame=false,seenFinger=false;
+    // Allow one short grace period for a second contact. The first
+    // packet moves the cursor only. A quick tap clicks on a clean up.
+    template<class Sink> bool commit(Sink &sink) {
+        if(down)return true;
+        down=true;
+        if(!sink.point(last,true))return false;
+        ++sent;return true;
+    }
     template<class Sink> bool release(Sink &sink) {
         if(!down)return true;
         if(!sink.point(last,false))return false;
         down=false;++sent;return true;
     }
     template<class Sink> bool abort(Sink &sink) {
-        blocked=true;gesture=false;
+        blocked=true;gesture=false;pending=0;firstCorner=0;
         return release(sink);
     }
     template<class Sink> bool tick(Sink &sink,uint64_t ms) {
+        if(pending && ms-firstCorner>10000)pending=0;
         if((count || blocked) && ms-activity>=2500) {
             if(!abort(sink))return false;
             owner=10;count=0;blocked=false;
         }
+        if(owner<10 && count && rotation && !gesture && !blocked && !down && ms-since>=65)
+            return commit(sink);
         return true;
     }
     template<class Sink> bool event(Sink &sink,unsigned id,unsigned phase,Finger p,uint64_t ms) {
@@ -45,27 +57,23 @@ struct Surface {
             count&=~mask;
             if(id==owner) {
                 owner=10;
+                if(!blocked && !gesture && rotation && !down && !commit(sink))return false;
                 if(!release(sink))return false;
                 if(!blocked && gesture && ms-since>=700 && ms-since<2400) {
                     if(!rotation) {
                         const unsigned c=corner(start);
-                        if(pending && c==3-pending) { rotation=pending; pending=0; }
-                        else pending=c;
+                        if(pending && ms-firstCorner<=10000 && c==3-pending) { rotation=pending; pending=0; }
+                        else {pending=c;firstCorner=ms;}
                     } else if(!sink.accessibility())return false;
-                } else if(!blocked && gesture && rotation && ms-since<700) {
-                    // A short tap in the gesture area is still an ordinary click.
-                    last=x710io::landscape(start,rotation==1);
-                    down=true;
-                    if(!sink.point(last,true) || !release(sink))return false;
-                    ++sent;
-                }
+                } else if(!rotation)pending=0;
+                // Reserve the shortcut corner. An aborted gesture must never click.
                 gesture=false;
             }
             if(!count)blocked=false;
             return true;
         }
         if(phase==1) {
-            activity=ms;
+            seenFinger=true;activity=ms;
             if(count || blocked){count|=mask;return abort(sink);}
             count=mask;owner=id;start=p;since=activity=ms;
             Finger pos=x710io::landscape(p,rotation==1);
@@ -75,41 +83,67 @@ struct Surface {
         activity=ms;
         if(gesture && (diff(start.x,p.x)>64 || diff(start.y,p.y)>64))return abort(sink);
         if(gesture)return true;
+        // Keep the original point during debounce. A fast movement
+        // before confirmation cancels the tap instead of clicking its end.
+        if(!down && phase==2 && ms-since<65 &&
+           (diff(start.x,p.x)>64 || diff(start.y,p.y)>64))return abort(sink);
+        if(!down) {
+            if(phase==1) {
+                last=x710io::landscape(p,rotation==1);
+                return sink.point(last,false);
+            }
+            if(ms-since<65)return true;
+            if(!commit(sink))return false;
+        }
         last=x710io::landscape(p,rotation==1);
-        if(!down && !sink.point(last,false))return false;
-        down=true;
         if(!sink.point(last,true))return false;
         ++sent;return true;
     }
     template<class Sink> bool batch(Sink &sink,const uint8_t *buf,unsigned bytes,uint64_t ms) {
         // Validate the entire FIFO first. Preserve a press and a release in the same read.
         x710io::Frame check={};
-        if(!x710io::decode(check,buf,bytes))return false;
+        invalidFrame=!x710io::decode(check,buf,bytes);
+        if(invalidFrame){if(!abort(sink))invalidFrame=false;return false;}
         if(!buf[0])return tick(sink,ms);
+        // Reject a mixed batch before forwarding even its first tap.
+        unsigned ids=count;
+        bool mixed=false;
         for(unsigned i=0;i<bytes;i+=16) {
             const auto e=buf+i;
-            if(e[0]&3u) {
-                // A reset/error or unexpected status must not leave a pointer down.
-                if(!abort(sink))return false;
-                owner=10;count=0;blocked=false;
-                continue;
+            if((e[0]&3u) || (e[6]>>6) || (e[7]>>6)){mixed=true;continue;}
+            ids|=1u<<((e[0]>>2)&15);
+        }
+        if(mixed || (ids&(ids-1))) {
+            if(!abort(sink))return false;
+            owner=10;activity=ms;
+            for(unsigned i=0;i<bytes;i+=16) {
+                const auto e=buf+i;
+                if(e[0]&3u)continue;
+                const unsigned mask=1u<<((e[0]>>2)&15);
+                if((e[0]>>6)==3)count&=~mask;
+                else count|=mask;
             }
+            blocked=count!=0;
+            return true;
+        }
+        for(unsigned i=0;i<bytes;i+=16) {
+            const auto e=buf+i;
             const unsigned id=(e[0]>>2)&15, phase=e[0]>>6;
-            const unsigned type=((e[6]>>6)<<2)|(e[7]>>6);
-            if(type && phase!=3){activity=ms;if(!abort(sink))return false;continue;}
             Finger p={16u*e[1]+e[3]/16,16u*e[2]+(e[3]&15),phase!=3};
             if(!event(sink,id,phase,p,ms))return false;
         }
         return true;
     }
 };
-// Two report IDs. An absolute pointer and a single fixed physical gesture shortcut.
+// Independent devices. An absolute pointer and a fixed accessibility shortcut.
 // No general key injection interface is provided.
 constexpr uint8_t descriptor[]={
     5,1,9,2,0xa1,1,0x85,1,9,1,0xa1,0,
     5,9,0x19,1,0x29,1,0x15,0,0x25,1,0x75,1,0x95,1,0x81,2,
     0x75,7,0x95,1,0x81,3,
     5,1,9,0x30,9,0x31,0x15,0,0x26,0xff,0x7f,0x75,16,0x95,2,0x81,2,0xc0,0xc0,
+};
+constexpr uint8_t shortcutDescriptor[]={
     5,1,9,6,0xa1,1,0x85,2,5,7,0x19,0xe0,0x29,0xe7,0x15,0,0x25,1,
     0x75,1,0x95,8,0x81,2,0x75,8,0x95,1,0x81,3,
     0x19,0,0x29,0x65,0x15,0,0x25,0x65,0x75,8,0x95,6,0x81,0,0xc0

@@ -51,7 +51,7 @@ def verify(dest, source, loader, codec, bands=None):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    trial = info['version'] == 'M16.7'
+    trial = info['version'] == 'M16.8'
     board = trial or info['version'] == 'M16.6'
     paired = board or info['version'] == 'M16.5'
     io_probe = paired or info['version'] == 'M16.4'
@@ -76,6 +76,7 @@ def verify(dest, source, loader, codec, bands=None):
     extra = []
     if io_probe:
         if board:
+            if trial:extra=['chip']
             assert info['touch_id'] is None
             assert info['touch_hid_enabled'] is False and info['x710_wifi_firmware_added'] is False
         else:
@@ -94,20 +95,20 @@ def verify(dest, source, loader, codec, bands=None):
                 assert b.BOARD.encode() in k and b' board2 ' in k
                 if trial:
                     assert info['input_trial']=='opt-in' and not info['pointer_tested'] and not info['keyboard_tested']
-                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input1]',b'SM-X710 Finger Pointer'))
+                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
             assert info['default_args'] == new['entry'][0]['args']
     assert [e['id'] for e in new['entry']] == ['xnu','control',*extra,'reset','shutdown']
     for entry in new['entry'][2+len(extra):]:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.7')
+    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.8')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
     if bands:
         live = (b.PAIRED,b.COMBINED) if paired else (b.COMBINED,b.BAND_TAGS[1])
         if board:
             live = (b.BOARD,b.INPUT) if trial else (b.BOARD,b.PAIRED)
-        tags = (live if io_probe else b.BAND_TAGS) + b.IO_TAGS[:len(extra)]
+        tags = (live if io_probe else b.BAND_TAGS) + ((b.INPUT,) if trial else b.IO_TAGS[:len(extra)])
     for e, tag in zip(new['entry'], tags):
         assert e['type'] == 'xnu' and e['path'] == 'Payloads/kernel.macho' and e['initrd'] == 'Payloads/scratch-data.img'
         expected = old['default_args'].replace('build-tag=X710r10', 'log-power=1 build-tag='+tag)
@@ -120,8 +121,8 @@ def verify(dest, source, loader, codec, bands=None):
             if tag in (b.BOARD,b.PAIRED,b.COMBINED):
                 option='xb=1 xi=1'
             if tag==b.INPUT:
-                option='xb=1 xi=4'
-            if e['id'] in extra:
+                option='xb=1 xi=6' if e['id']=='chip' else 'xb=1 xi=5'
+            if not trial and e['id'] in extra:
                 option = 'xi='+str(extra.index(e['id'])+1)
                 if e['id']=='events':
                     option += ' ti='+str(info['touch_id'])
@@ -131,7 +132,9 @@ def verify(dest, source, loader, codec, bands=None):
     assert 'data-reset' not in str(new) and 'gpu-power=0' not in str(new)
     print('PASS desktop and selected diagnostics, distinct tags and no reset of Data')
     service_test(after[-1][2], [*lines,old['default_args']], timing_test or bool(bands))
-    if extra:
+    if trial:
+        service_test(after[-1][2], [new['entry'][2]['args'],lines[0],old['default_args']],True)
+    elif extra:
         active = [e['args'] for e in new['entry'][2:-2]]
         service_test(after[-1][2], [active[0],active[1],old['default_args']], True)
         if len(active)==3:

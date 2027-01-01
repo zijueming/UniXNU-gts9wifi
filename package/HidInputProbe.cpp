@@ -326,22 +326,9 @@ void native_hid_input_probe(void) {
 // Called once by the SM-X710 input worker. No normal cover code can run in
 // this profile. Only the existing KeyboardCover.cpp initializer is shared.
 extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_KeyboardCover.cpp");
-extern "C" IOService *x710_pointer_new();
-extern "C" void *x710_pointer_open() {
-    if(OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily"))return nullptr;
-    const OSSymbol *name=OSSymbol::withCString("IOHIDDevice");
-    const OSMetaClass *meta=name?OSMetaClass::getMetaClassWithName(name):nullptr;
-    OSSafeReleaseNULL(name);
-    if(!meta || meta->getClassSize()!=208)return nullptr;
-    OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
-        true,false,kOSKextExcludeNone,kOSKextExcludeNone,nullptr);
-    void *module=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if(!module)return nullptr;
-    sheng_keyboard_cover_static_init();
-    if(OSMetaClass::postModLoad(module))return nullptr;
-    auto match=IOService::serviceMatching("IOHIDResource");
-    IOService *owner=match?IOService::waitForMatchingService(match,5000000000ULL):nullptr;
-    IOService *hid=owner?x710_pointer_new():nullptr;
+extern "C" IOService *x710_pointer_new(bool);
+static IOService *x710_attach(IOService *owner,bool shortcut) {
+    IOService *hid=owner?x710_pointer_new(shortcut):nullptr;
     if(hid) {
         bool attached=hid->init() && hid->attach(owner);
         if(!attached || !hid->start(owner)) {
@@ -349,6 +336,28 @@ extern "C" void *x710_pointer_open() {
             OSSafeReleaseNULL(hid);
         }
     }
+    return hid;
+}
+extern "C" void *x710_pointer_open(void **shortcut,bool *eventDriver) {
+    *shortcut=nullptr;*eventDriver=false;
+    if(OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily"))return nullptr;
+    const OSSymbol *name=OSSymbol::withCString("IOHIDDevice");
+    const OSMetaClass *meta=name?OSMetaClass::getMetaClassWithName(name):nullptr;
+    OSSafeReleaseNULL(name);
+    if(!meta || meta->getClassSize()!=208)return nullptr;
+    const auto status=OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
+        true,false,kOSKextExcludeNone,kOSKextExcludeNone,nullptr);
+    const OSSymbol *driverName=OSSymbol::withCString("IOHIDEventDriver");
+    *eventDriver=!status || (driverName && OSMetaClass::getMetaClassWithName(driverName));
+    OSSafeReleaseNULL(driverName);
+    void *module=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if(!module)return nullptr;
+    sheng_keyboard_cover_static_init();
+    if(OSMetaClass::postModLoad(module))return nullptr;
+    auto match=IOService::serviceMatching("IOHIDResource");
+    IOService *owner=match?IOService::waitForMatchingService(match,5000000000ULL):nullptr;
+    IOService *hid=x710_attach(owner,false);
+    if(hid)*shortcut=x710_attach(owner,true);
     OSSafeReleaseNULL(owner);OSSafeReleaseNULL(match);
     return hid;
 }

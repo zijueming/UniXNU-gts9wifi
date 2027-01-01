@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included in the X710IoProbe.cpp translation unit. Active mode requires the
-// dedicated trial tag + xi=4, runs once, and leaves M16.6/5 boots untouched.
+// dedicated trial tag + xi=5/6, runs once, and leaves M16.6/5 boots untouched.
 #pragma once
 #include "X710Surface.h"
 #include "TouchBoard.h"
+#include "X710Wire.h"
 #ifdef X710_HOST
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *,uint32_t,uint32_t);
 #else
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *,uint32_t,uint32_t) __attribute__((weak_import));
 #endif
-extern "C" void *x710_pointer_open();
+extern "C" void *x710_pointer_open(void **,bool *);
 extern "C" bool x710_pointer_emit(void *,const uint8_t *,unsigned);
 extern "C" void x710_pointer_close(void *);
 
@@ -17,21 +18,33 @@ namespace x710io {
 namespace trial {
 enum Stage : unsigned {Waiting=1,NoDisplay,NoMap,NoBoard,InUse,NoClock,NoProtocol,NoTiming,
                       BadMux,LinesLow,Busy,NoAnswer,WrongChip,NoHid,NoScan,Calibrate,
-                      Active,ReadFailed,BadFrame,HidFailed,RestoreFailed,Stopped};
+                      Active,ReadFailed,BadFrame,HidFailed,RestoreFailed,Stopped,
+                      // 7 remains reserved for the ambiguous M16.7 report.
+                      RevisionUnreadable=23,ProtocolMismatch,InterfaceUnreadable,FifoDisabled,PrepareRejected,
+                      Identified,WireEngineBusy,WirePinsBusy,WireLinesLow,WireIdFailure,WireWrongChip,
+                      WireScanFailure,WireReadFailure,WireLostOwner,EventReceived};
+static unsigned wirePath,wireError,hidFlags,busyMask,cleanupError;
+static void noteHid(unsigned flag){__atomic_fetch_or(&hidFlags,flag,__ATOMIC_RELEASE);}
+static bool identifyOnly;
+static unsigned observedProtocol;
 static unsigned state;
 static void mark(Stage s) {__atomic_store_n(&state,unsigned(s),__ATOMIC_RELEASE);}
 static unsigned report(char *out,unsigned n) {
     unsigned stage=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
     if(!stage)return 0;
     // Do not record key reports, gesture positions or counts during login.
-    int k=snprintf(out,n,"[x710 input1] %u",stage);
+    const unsigned proto=stage==ProtocolMismatch?__atomic_load_n(&observedProtocol,__ATOMIC_RELAXED):0;
+    int k=snprintf(out,n,"[x710 input2] %u path=%u err=%u proto=%u hid=%u busy=%u cleanup=%u",stage,
+        __atomic_load_n(&wirePath,__ATOMIC_RELAXED),__atomic_load_n(&wireError,__ATOMIC_RELAXED),proto,__atomic_load_n(&hidFlags,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&busyMask,__ATOMIC_RELAXED),__atomic_load_n(&cleanupError,__ATOMIC_RELAXED));
     return k>0 && unsigned(k)<n?unsigned(k):0;
 }
-static bool enabled() {
+static bool enabled(bool &idOnly) {
     unsigned val=0;
     char tag[32]={};
-    if(!PE_parse_boot_argn("xi",&val,sizeof val) || val!=4 ||
-       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M167"))return false;
+    if(!PE_parse_boot_argn("xi",&val,sizeof val) || (val!=5 && val!=6) ||
+       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M168"))return false;
+    idOnly=val==6;
     const char *exclude[]={"keyboard","touch","touch-hid","bluetooth","wifi","swipe","ti",
                            "offline-hid-input","offline-hid-home","buttons","adsp","audio","dp"};
     for(auto key:exclude)if(PE_parse_boot_argn(key,&val,sizeof val))return false;
@@ -41,20 +54,31 @@ static bool enabled() {
     return is("xb",1) && is("dpu-scanout",0) && is("fb-half",2) && is("usb",0) && is("platform-sleep",0);
 }
 struct Sink {
-    void *ctx=nullptr;
+    void *ctx=nullptr,*keys=nullptr;
+    bool held=false;
     bool point(Finger p,bool pressed) {
         uint8_t b[6];x710input::pointer(b,p,pressed);
-        return x710_pointer_emit(ctx,b,sizeof b);
+        const bool ok=x710_pointer_emit(ctx,b,sizeof b);
+        if(ok)noteHid(8);
+        return ok;
     }
-    bool accessibility() {
-        using namespace x710input;
-        const bool on=x710_pointer_emit(ctx,panelOn,sizeof panelOn);
-        IOSleep(55);
+    bool releaseKeys() {
+        if(!held)return true;
         for(unsigned i=0;i<3;++i) {
-            if(x710_pointer_emit(ctx,panelOff,sizeof panelOff))return on;
+            if(x710_pointer_emit(keys,x710input::panelOff,sizeof x710input::panelOff)){held=false;return true;}
             IOSleep(2);
         }
         return false;
+    }
+    bool accessibility() {
+        using namespace x710input;
+        if(!keys){noteHid(32);return true;}
+        held=true;
+        const bool on=x710_pointer_emit(keys,panelOn,sizeof panelOn);
+        if(on)IOSleep(55);
+        if(!releaseKeys()){noteHid(32);return false;}
+        noteHid(on?16:32);
+        return true;
     }
 };
 static constexpr unsigned savedRegs[]={
@@ -69,7 +93,51 @@ struct Session {
     Report r={};
     GeniI2c bus={};
     unsigned oldCfg[2]={},pinned=0,restore[regCount]={};
-    bool voted=false,configured=false;
+    bool voted=false,configured=false,software=false;
+    TouchWire<TouchPads> wire{};
+    // No FIFO, interrupt mask, DMA descriptor or GPI writes here. Sample the
+    // SE master, secondary, DMA-active and pending interrupts while clocked.
+    bool unclaimed() const {
+        if(!running())return false;
+        const auto p=se.p;
+        const unsigned f=p[GENI_IF_DISABLE/4];
+        unsigned mask=0;
+        if(f==~0u || !(f&1) || ((p[GENI_FW_REVISION/4]>>8)&255)!=GENI_PROTO_I2C)mask|=1;
+        if(p[GENI_STATUS/4]&0x1001u)mask|=2;
+        if(p[0xe40/4]&3u)mask|=4;
+        if(p[GENI_M_IRQ_STATUS/4] || p[0x640/4])mask|=8;
+        if(p[0xc40/4] || p[0xd40/4])mask|=16;
+        if(pads.p[25*0x400]&0x1a3cu)mask|=32;
+        if(mask)__atomic_fetch_or(&busyMask,mask,__ATOMIC_RELAXED);
+        return !mask;
+    }
+    bool exchange(unsigned cmd,uint8_t *out,unsigned n) {
+        if(!unclaimed()){wire.fault=WireOwner;return false;}
+        const bool ok=wire.transfer(cmd,out,n);
+        if(!unclaimed()){wire.fault=WireOwner;return false;}
+        return ok;
+    }
+    Stage startWire() {
+        software=true;
+        wire.owner=this;wire.check=[](void *ctx){return static_cast<Session *>(ctx)->unclaimed();};
+        __atomic_store_n(&wirePath,2u,__ATOMIC_RELAXED);
+        for(unsigned i=0;i<4;++i) {
+            if(!unclaimed())return WireEngineBusy;
+            IODelay(50);
+        }
+        if(!wire.pins.acquire(pads.p,oldCfg))return WirePinsBusy;
+        if(!wire.idle())return WireLinesLow;
+        for(unsigned i=0;i<2;++i) {
+            uint8_t id[5]={};
+            if(!exchange(0x22,id,5))return WireIdFailure;
+            if(!x710input::signature(id))return WireWrongChip;
+            IOSleep(5);
+        }
+        return identifyOnly?Identified:Calibrate;
+    }
+    bool readEvents(unsigned cmd,uint8_t *out,unsigned n) {
+        return software?exchange(cmd,out,n):ready() && receive(r,eng,bus,uint8_t(cmd),out,n);
+    }
     bool running() const {
         auto g=gcc.p;
         const unsigned v=g[TB_GCC_VOTE_ENABLE/4];
@@ -102,7 +170,7 @@ struct Session {
         if((*vote&qupVotes) || (pads.p[25*0x400]&0x23c))return InUse;
         for(unsigned i=0;i<2;++i) {
             oldCfg[i]=pads.p[(44+i)*0x400];
-            if(oldCfg[i]&0x123c)return InUse;
+            if(oldCfg[i]&0x1a3c)return InUse;
         }
 #ifndef X710_HOST
         if(!sm8550_gcc_update32)return NoClock;
@@ -114,7 +182,18 @@ struct Session {
         if(!se.open(TB_SE_BASE,TB_SE_SIZE))return NoMap;
         auto p=se.p;
         if(!running())return NoClock;
-        if(((p[GENI_FW_REVISION/4]>>8)&255)!=GENI_PROTO_I2C || (p[GENI_IF_DISABLE/4]&1))return NoProtocol;
+        // Same short-circuit read order. Do not touch FIFO or DMA on refusal.
+        const uint32_t rev=p[GENI_FW_REVISION/4];
+        if(rev==~0u)return RevisionUnreadable;
+        const unsigned proto=(rev>>8)&255u;
+        if(proto!=GENI_PROTO_I2C) {
+            __atomic_store_n(&observedProtocol,proto,__ATOMIC_RELAXED);
+            return ProtocolMismatch;
+        }
+        const uint32_t disabled=p[GENI_IF_DISABLE/4];
+        if(disabled==~0u)return InterfaceUnreadable;
+        if(disabled&1u)return startWire();
+        __atomic_store_n(&wirePath,1u,__ATOMIC_RELAXED);
         if(!quiet(p))return Busy;
         const unsigned clock=p[GENI_CLK_CFG/4],scl=p[GENI_SCL_COUNTERS/4];
         if(!(clock&1) || clock==~0u || !scl || scl==~0u)return NoTiming;
@@ -127,7 +206,7 @@ struct Session {
             auto cfg=pads.p+(44+i)*0x400;
             if(*cfg!=oldCfg[i])return BadMux;
             // QUP1 SE4, input/open-drain, no forced level. Preserve unrelated bits.
-            const unsigned proposed=(oldCfg[i]&~0x3ffu)|4u;
+            const unsigned proposed=TouchPads::input(oldCfg[i])|4u;
             *cfg=proposed;++pinned;
             if(*cfg!=proposed)return BadMux;
         }
@@ -136,18 +215,19 @@ struct Session {
         if(!running() || !quiet(p))return Busy;
         eng={p,false};GeniIo io={readReg,writeReg,&eng};
         configured=true;
-        if(geni_i2c_prepare(&bus,&io,0x49,nullptr))return NoProtocol;
+        if(geni_i2c_prepare(&bus,&io,0x49,nullptr))return PrepareRejected;
         for(unsigned t=0;t<2;++t) {
             uint8_t id[5]={};
             if(!ready() || !receive(r,eng,bus,0x22,id,5))return NoAnswer;
             if(!x710input::signature(id))return WrongChip;
             IOSleep(5);
         }
-        return Calibrate;
+        return identifyOnly?Identified:Calibrate;
     }
     bool ready() const {return running() && !eng.bad && stableLines() && quiet(eng.p);}
     bool scan() {
         // Enable the volatile scan mode only after both chip matches.
+        if(software)return exchange(0xa0,nullptr,0);
         const uint8_t sense[]={0xa0,0,1};
         if(!ready() || geni_i2c_start_write_bytes(&bus,sense,sizeof sense))return false;
         for(unsigned round=0;round<3;++round) {
@@ -161,6 +241,13 @@ struct Session {
         return false;
     }
     bool finish() {
+        // Software path never programmed the SE. Release lines even if
+        // clocks disappeared. Do not clear votes under a newly active SE.
+        bool restored=true;
+        if(software) {
+            restored=wire.pins.restore();
+            if(!running() || (se.p[GENI_STATUS/4]&0x1001u) || (se.p[0xe40/4]&3u))return false;
+        }
         // Never remove clocks under a live or stalled transfer.
         if(configured) {
             if(!running() || !quiet(se.p) || geni_i2c_busy(&bus))return false;
@@ -170,7 +257,7 @@ struct Session {
         while(pinned) {
             unsigned i=--pinned;
             auto cfg=pads.p+(44+i)*0x400;
-            if(*cfg!=((oldCfg[i]&~0x3ffu)|4u))return false;
+            if(*cfg!=(TouchPads::input(oldCfg[i])|4u))return false;
             *cfg=oldCfg[i]; if(*cfg!=oldCfg[i])return false;
         }
         if(voted) {
@@ -178,28 +265,32 @@ struct Session {
             if((*vote&qupVotes)!=qupVotes || *vote==~0u)return false;
             if(!sm8550_gcc_update32(vote,qupVotes,0) || (*vote&qupVotes))return false;
         }
-        return true;
+        return restored;
     }
     Stage loop(Sink &sink,x710input::Surface &surface) {
-        if(!scan())return NoScan;
+        if(!scan())return software?WireScanFailure:NoScan;
         mark(Calibrate);
         const uint64_t start=millis();
         unsigned idle=0;
         for(;;) {
             IOSleep(10);
             if(!surface.rotation && millis()-start>180000)return Stopped;
-            if(!surface.tick(sink,millis()))return HidFailed;
             const auto irq=pads.p[25*0x400+1];
             if(irq==~0u || (pads.p[25*0x400]&0x23c))return BadMux;
             if((irq&1) && ++idle<10)continue;
             idle=0;
             uint8_t data[eventBytes*batchMax]={};
-            if(!ready() || !receive(r,eng,bus,0x60,data,eventBytes))return ReadFailed;
-            if(!data[0])continue;
+            if(!readEvents(0x60,data,eventBytes))return software?WireReadFailure:ReadFailed;
+            // A queued cancel or second finger wins over the press timer.
+            if(!data[0]) {
+                if(!surface.tick(sink,millis()))return HidFailed;
+                continue;
+            }
             const unsigned n=data[7]&63u;
             if(n>=batchMax)return BadFrame;
-            if(n && (!ready() || !receive(r,eng,bus,0x61,data+eventBytes,n*eventBytes)))return ReadFailed;
-            if(!surface.batch(sink,data,(1+n)*eventBytes,millis()))return BadFrame;
+            if(n && !readEvents(0x61,data+eventBytes,n*eventBytes))return software?WireReadFailure:ReadFailed;
+            if(!surface.batch(sink,data,(1+n)*eventBytes,millis()))return surface.invalidFrame?BadFrame:HidFailed;
+            if(surface.seenFinger && !surface.rotation)mark(EventReceived);
             if(surface.rotation)mark(Active);
         }
     }
@@ -210,16 +301,28 @@ static void worker(void *,wait_result_t) {
     Session s;
     Stage result=s.open();
     if(result==Calibrate) {
-        Sink sink;sink.ctx=x710_pointer_open();
+        Sink sink;bool eventDriver=false;
+        sink.ctx=x710_pointer_open(&sink.keys,&eventDriver);
+        noteHid((eventDriver?1u:0u)|(sink.ctx?2u:0u)|(sink.keys?4u:0u));
         if(!sink.ctx)result=NoHid;
         else {
             x710input::Surface surface;
             result=s.loop(sink,surface);
             for(unsigned i=0;i<3 && !surface.release(sink);++i)IOSleep(2);
+            if(surface.down)result=HidFailed;
+            if(!sink.releaseKeys())result=HidFailed;
+            if(sink.keys)x710_pointer_close(sink.keys);
             x710_pointer_close(sink.ctx);
         }
     }
-    if(!s.finish())result=RestoreFailed;
+    if(s.software) {
+        __atomic_store_n(&wireError,unsigned(s.wire.fault),__ATOMIC_RELAXED);
+        if(s.wire.fault==WireOwner)result=WireLostOwner;
+    }
+    if(!s.finish()) {
+        __atomic_store_n(&cleanupError,1u,__ATOMIC_RELAXED);
+        if(result==Identified || result==Stopped)result=RestoreFailed;
+    }
     mark(result);
 }
 } // trial

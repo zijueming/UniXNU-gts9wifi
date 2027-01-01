@@ -483,21 +483,30 @@ extern "C" void sheng_keyboard_cover_output_sink(void (*sink)(void *, uint8_t), 
 #include "X710Surface.h"
 class X710FingerPointer : public IOHIDDevice {
     OSDeclareDefaultStructors(X710FingerPointer)
+    bool shortcut=false;
 public:
+    void selectShortcut(bool value) {shortcut=value;}
     OSString *newTransportString() const override {return OSString::withCString("I2C");}
-    OSString *newProductString() const override {return OSString::withCString("SM-X710 Finger Pointer");}
+    OSString *newProductString() const override {return OSString::withCString(shortcut?"SM-X710 Accessibility Shortcut":"SM-X710 Finger Pointer");}
     OSNumber *newVendorIDNumber() const override {return OSNumber::withNumber(0ULL,32);}
-    OSNumber *newProductIDNumber() const override {return OSNumber::withNumber(0x0710,32);}
+    OSNumber *newProductIDNumber() const override {return OSNumber::withNumber(shortcut?0x0711:0x0710,32);}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
-        *out=IOBufferMemoryDescriptor::withBytes(x710input::descriptor,sizeof(x710input::descriptor),kIODirectionNone);
+        *out=shortcut
+            ? IOBufferMemoryDescriptor::withBytes(x710input::shortcutDescriptor,sizeof(x710input::shortcutDescriptor),kIODirectionNone)
+            : IOBufferMemoryDescriptor::withBytes(x710input::descriptor,sizeof(x710input::descriptor),kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
     }
     bool start(IOService *provider) override {
         return setProperty("HIDDefaultBehavior",true) && IOHIDDevice::start(provider);
     }
     bool emit(const uint8_t *bytes,unsigned n) {
-        if(isInactive() || !bytes || (n!=6 && n!=9))return false;
+        if(isInactive() || !bytes)return false;
+        if(shortcut) {
+            if(n!=9)return false;
+            const auto *allowed=bytes[1]?x710input::panelOn:x710input::panelOff;
+            for(unsigned i=0;i<n;++i)if(bytes[i]!=allowed[i])return false;
+        } else if(n!=6 || bytes[0]!=1 || bytes[1]>1)return false;
         IOBufferMemoryDescriptor *packet=IOBufferMemoryDescriptor::withBytes(bytes,n,kIODirectionNone);
         if(!packet)return false;
         auto rc=handleReport(packet,kIOHIDReportTypeInput,0);
@@ -506,7 +515,11 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(X710FingerPointer, IOHIDDevice)
-extern "C" IOService *x710_pointer_new() {return new X710FingerPointer;}
+extern "C" IOService *x710_pointer_new(bool shortcut) {
+    X710FingerPointer *p=new X710FingerPointer;
+    if(p)p->selectShortcut(shortcut);
+    return p;
+}
 extern "C" bool x710_pointer_emit(void *device,const uint8_t *bytes,unsigned n) {
     auto pointer=OSDynamicCast(X710FingerPointer,static_cast<IOService *>(device));
     return pointer && pointer->emit(bytes,n);

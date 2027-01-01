@@ -127,7 +127,7 @@ static void writeReg(void *context,uint32_t offset,uint32_t value) {
     e.p[offset/4]=value;
 }
 static bool quiet(const volatile uint32_t *p) {
-    return !(p[GENI_STATUS/4]&3u) && !(p[GENI_DMA_MODE/4]&1u) &&
+    return !(p[GENI_STATUS/4]&0x1003u) && !(p[GENI_DMA_MODE/4]&1u) &&
            !GENI_TX_FIFO_WORDS(p[GENI_TX_FIFO_STATUS/4]) &&
            !GENI_RX_FIFO_WORDS(p[GENI_RX_FIFO_STATUS/4]) && !p[GENI_M_IRQ_STATUS/4];
 }
@@ -341,8 +341,10 @@ static unsigned options() {
 
 extern "C" void x710_io_start(void) {
     using namespace x710io;
-    if(trial::enabled()) {
+    bool idOnly=false;
+    if(trial::enabled(idOnly)) {
         if(__atomic_exchange_n(&started,1u,__ATOMIC_ACQUIRE))return;
+        trial::identifyOnly=idOnly;
         trial::mark(trial::Waiting);
         thread_t thread=nullptr;
         if(kernel_thread_start(trial::worker,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
