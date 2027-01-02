@@ -289,11 +289,11 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    current=summary['tag']=='X710M168'
+    current=summary['tag'] in ('X710M168','X710M169')
     trial=current or summary['tag']=='X710M167'
     route={}
     if current:
-        require(summary['menu_id'] in ('control','chip'),'bad M16.8 menu id')
+        require(summary['menu_id'] in ('control','chip'),'bad input2 menu id')
     if trial:
         names=('missing','waiting','no-display','map-error','no-board','in-use','no-clock','no-protocol',
                'no-timing','mux-failed','lines-low','busy','no-answer','wrong-chip','no-hid','no-scan',
@@ -304,6 +304,7 @@ def analyze(data, menu):
             names+=('identified','wire-engine-busy','wire-pins-busy','wire-lines-low','wire-id-failure',
                     'wire-wrong-chip','wire-scan-failure','wire-read-failure','wire-lost-owner','event-received')
         observed_protocol=None
+        chip_result=None
         stages=[]
         for row in rows:
             reports=[s for s in row.splitlines() if s.startswith('[x710 ')]
@@ -311,8 +312,12 @@ def analyze(data, menu):
             if reports:
                 line=reports[0]
                 if current:
+                    retry=re.search(r' retries=([12])$',line)
+                    if retry:line=line[:retry.start()]
+                    suffix=re.search(r' idtry=([12]) nack=([123])$',line)
+                    if suffix:line=line[:suffix.start()]
                     detail=re.fullmatch(r'\[x710 input2\] ([1-9][0-9]?) path=([012]) err=([0-6]) proto=([0-9]{1,3}) hid=([0-9]{1,2}) busy=([0-9]{1,2}) cleanup=([01])',line)
-                    require(detail,'bad M16.8 status format')
+                    require(detail,'bad input2 status format')
                     code,path,err,proto,flags,busy,cleanup=map(int,detail.groups())
                     require(flags<=63 and busy<=63 and (code==24 or proto==0),'bad input details')
                     require(summary['menu_id']!='chip' or (not flags and code not in (14,15,16,17,18,19,20,34,35,37)),'input during ID test')
@@ -322,6 +327,24 @@ def analyze(data, menu):
                                busy_mask=busy,cleanup_failed=bool(cleanup),hid_flags=flags,
                                driver_loaded=bool(flags&1),pointer_started=bool(flags&2),shortcut_started=bool(flags&4),
                                pointer_submitted=bool(flags&8),shortcut_submitted=bool(flags&16),shortcut_failed=bool(flags&32))
+                    if retry:
+                        require(summary['tag']=='X710M169' and path==2 and code!=1,
+                                'unexpected GPIO ID retry count')
+                        route['id_retries']=int(retry[1])
+                    if summary['tag']=='X710M169' and summary['menu_id']=='chip':
+                        if code==28:
+                            require(path in (1,2) and not (err or busy or cleanup),'inconsistent ID success')
+                        if code==32 and err==4:
+                            require(suffix and route.get('id_retries')==2,'incomplete GPIO ID NACK detail')
+                        # A completed ID-only worker cannot transition to another result.
+                        require(chip_result is None or chip_result==reports[0],'changed terminal ID report')
+                        if code!=1:chip_result=reports[0]
+                    if suffix:
+                        require(summary['tag']=='X710M169' and summary['menu_id']=='chip' and
+                                (code,path,err,proto,flags,busy)==(32,2,4,0,0,0),
+                                'unexpected GPIO ID NACK detail')
+                        route.update(id_attempt=int(suffix[1]),
+                                     nack_at=('address-write','id-command','address-read')[int(suffix[2])-1])
                     line=f'[x710 input1] {code}'+(f' proto={proto}' if code==24 else '')
                 m=re.fullmatch(r'\[x710 input1\] ([1-9][0-9]?)(?: proto=(0|[1-9][0-9]{0,2}))?',line)
                 require(m and int(m[1])<len(names),'malformed input stage')
@@ -342,7 +365,7 @@ def analyze(data, menu):
         require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1',want}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168')
+        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168','X710M169')
         prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
         if paired:

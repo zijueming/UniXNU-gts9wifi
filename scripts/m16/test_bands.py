@@ -96,11 +96,11 @@ def run_suite(gop, old, output):
         args = [e['args'] for e in entries]
         verify.service_test(build.display_service(bands=True),args+['build-tag=X710M161'],True)
         (output/'menu.toml').write_bytes(menu)
-        def run(m,tag,half,dpu,expect,cancel=False):
+        def run(m,tag,half,dpu,expect,cancel=False,xi=1):
             env = dict(os.environ)
             if cancel:
                 env['TEST_CANCEL']='1'
-            return subprocess.check_output([tmp/'test',str(m),tag,str(half),str(dpu),str(expect)],
+            return subprocess.check_output([tmp/'test',str(m),tag,str(half),str(dpu),str(expect),str(xi)],
                                            env=env,cwd=tmp,text=True)
         for opts in [(0,a,2,0),(1,b,2,0),(1,a+'X',2,0),(2,b,1,0),(1,a,2,2),(2,'X710r10',2,0)]:
             assert not run(*opts,0)
@@ -109,8 +109,11 @@ def run_suite(gop, old, output):
         assert not run(2,'X710M164',2,0,0)
         assert run(1,build.PAIRED,2,0,1)==live
         assert run(1,build.BOARD,2,0,1)==live
-        assert run(1,build.INPUT,2,0,1)==live
-        assert not run(1,build.INPUT,2,1,0)
+        for xi in (5,6):
+            assert run(1,build.INPUT,2,0,1,xi=xi)==live
+            assert not run(1,build.INPUT,2,1,0,xi=xi)
+            assert not run(1,'X710M168',2,0,0,xi=xi)
+        assert not run(1,build.INPUT,2,0,0)
         assert not run(1,build.BOARD,2,1,0)
         for opts in [(2,build.PAIRED,2,0),(1,build.PAIRED,2,1),(1,build.PAIRED,1,0),(1,build.PAIRED+'X',2,0)]:
             assert not run(*opts,0)

@@ -74,10 +74,13 @@ IODeviceMemory *IODeviceMemory::withRange(uint64_t a,unsigned n) {
 }
 int kernel_thread_start(void (*f)(void *,int),void *arg,thread_t *t){++threadCount;f(arg,0);*t=&mem;return 0;}
 void thread_deallocate(thread_t t){assert(t==&mem);}
-void IODelay(unsigned us){clockTicks+=us;}
+static void (*padStep)()=nullptr;
+static void (*padWait)(unsigned)=nullptr;
+void IODelay(unsigned us){clockTicks+=us;if(padStep)padStep();}
 static bool simulateHandoff;
 void IOSleep(unsigned ms) {
     clockTicks+=1000*ms;
+    if(padWait)padWait(ms);
     if(simulateHandoff && ms==500) {
         assert(latest.gateStage==1 && latest.early.valid && !latest.late.valid);
         native_legacy_transfer_calls=200;
@@ -166,6 +169,7 @@ static int prepareModel(GeniI2c *g,const GeniIo *io,uint8_t address,uint32_t *co
 }
 static void reset(unsigned mode=1) {
     assert(!maps);
+    trial::idNackSlot=trial::idRetries=0;
     trial::state=0;simulateHandoff=false;started=0;latest={};failAt=0;conflict=nullptr;
     memset(opens,0,sizeof opens);memset(pins,0,sizeof pins);memset(se,0,sizeof se);
     memset(root,0,sizeof root);memset(gccRegs,0,sizeof gccRegs);
@@ -365,7 +369,7 @@ extern "C" bool x710_pointer_emit(void *c,const uint8_t *b,unsigned n) {
 }
 extern "C" void x710_pointer_close(void *c){assert(c==&opened || c==&hidReports);++closed;}
 static void trialSetup() {
-    boardSetup();buildTag="X710M168";xi=5;ti=0;
+    boardSetup();buildTag="X710M169";xi=5;ti=0;
     trial::wirePath=trial::wireError=trial::hidFlags=trial::busyMask=trial::cleanupError=0;
     opened=closed=hidReports=0;
     se[GENI_M_IRQ_EN/4]=se[GENI_SE_IRQ_EN/4]=0;
@@ -390,7 +394,7 @@ struct Slave {
     bool low[2]={},slaveLow=false,rx=false,nack=false,conflict=false;
     unsigned starts=0,stops=0,rises=0,bit=0,byte=0,n=0,reads=0,stretch=0;
     unsigned ownsCalls=0,loseAt=0,lateAt=0,lastNack=0;
-    uint8_t sent[6]={};
+    uint8_t sent[18]={};
     uint8_t response[5]={'S','T',0x39,0x36,3};
     bool drive(unsigned i,bool pull) {
         const bool changed=low[i]!=pull;
@@ -414,10 +418,10 @@ struct Slave {
                     ++reads;
                     if(!low[0]){lastNack=reads;rx=false;}
                 } else {
-                    assert(n<6);
+                    assert(n<sizeof sent);
                     sent[n++]=uint8_t(byte);
                     slaveLow=!nack;
-                    if(byte==0x93)rx=true;
+                    if(byte==0x93 && !nack)rx=true;
                 }
                 bit=byte=0;
             }
@@ -430,6 +434,85 @@ struct Slave {
     }
     bool release(){low[0]=low[1]=false;return true;}
 };
+// Feed the real GPIO worker with a simulated 0x49 slave by observing OE
+// transitions during IODelay. Inject failures only in the test environment.
+struct LinkModel {
+    Slave s;
+    unsigned slot=0,failures=0,settles=0,backoffs=0;
+    bool busyAfterNack=false,stopLow=false,corruptSecond=false;
+};
+static LinkModel linkModel;
+static void modelDelay() {
+    auto &m=linkModel;auto &s=m.s;
+    if(m.corruptSecond && s.stops==1)s.response[4]=4;
+    s.nack=m.slot && s.n+1<=m.slot*m.failures && (s.n+1)%m.slot==0;
+    for(unsigned i=0;i<2;++i) {
+        auto p=pins+(44+i)*0x400;
+        assert(!(p[1]&2u));
+        if((p[0]&trial::TouchPads::oe))assert(m.settles==1);
+        s.drive(i,(p[0]&trial::TouchPads::oe)!=0);
+    }
+    for(unsigned i=0;i<2;++i)pins[(44+i)*0x400+1]=s.level(i);
+    if(m.stopLow && s.stops)pins[44*0x400+1]=0;
+}
+static void modelWait(unsigned ms) {
+    if(ms!=35 && ms!=10)return;
+    for(unsigned i=0;i<2;++i)assert(pins[(44+i)*0x400]==(1u<<13));
+    auto &m=linkModel;
+    if(ms==35){++m.settles;assert(!m.s.starts);}
+    if(ms==10) {
+        ++m.backoffs;assert(m.s.stops && !m.s.low[0] && !m.s.low[1]);
+        if(m.busyAfterNack)se[GENI_M_IRQ_STATUS/4]=1;
+    }
+}
+static void linkTests() {
+    using namespace trial;
+    auto runLink=[](LinkModel value,Stage expected,unsigned retries,unsigned delays,unsigned mode=6u) {
+        trialSetup();xi=mode;se[GENI_IF_DISABLE/4]=1;
+        linkModel=value;padStep=modelDelay;padWait=modelWait;
+        trialRun(expected);
+        padStep=nullptr;padWait=nullptr;
+        const auto &m=linkModel;
+        assert(!prepares && !reads && !opened && !hidReports && !hidFlags && !cleanupError);
+        assert(wirePath==2 && idRetries==retries && m.backoffs==delays && m.settles==1);
+        assert(clockTicks<110000 && !pins[44*0x400] && !pins[45*0x400]);
+        char line[256],small[256];
+        assert(x710_io_report(line,sizeof line));
+        assert(!x710_io_report(small,strlen(line)) && x710_io_report(small,strlen(line)+1)==strlen(line));
+        assert(!strcmp(small,line));
+        if(retries)assert(strstr(line,retries==1?" retries=1":" retries=2"));
+        else assert(!strstr(line," retries="));
+        if(expected==WireIdFailure && wireError==WireNack && mode==6) {
+            char tail[64];
+            snprintf(tail,sizeof tail," idtry=%u nack=%u retries=2",(m.slot-1)/3+1,(m.slot-1)%3+1);
+            assert(strstr(line,tail));
+        } else assert(!strstr(line," idtry="));
+    };
+    LinkModel a={};
+    runLink(a,trial::Identified,0,0);
+    assert(linkModel.s.reads==10 && linkModel.s.n==6);
+    for(unsigned slot=1;slot<=6;++slot)for(unsigned count=1;count<=3;++count) {
+        LinkModel v={};v.slot=slot;v.failures=count;
+        runLink(v,count==3?WireIdFailure:trial::Identified,count==3?2:count,count==3?2:count);
+        auto &s=linkModel.s;
+        assert(s.n==count*slot+(count<3?6:0) && s.reads==(slot>3?5*count:0)+(count<3?10:0));
+        assert(!s.low[0] && !s.low[1] && s.stops==count*(slot>3?2:1)+(count<3?2:0));
+        assert(wireError==(count<3?WireOk:WireNack));
+        const unsigned expected[]={0x92,0x22,0x93};
+        for(unsigned j=0;j<s.n;++j)assert(s.sent[j]==expected[(j<slot*count?j%slot:j-slot*count)%3]);
+    }
+    a.corruptSecond=true;runLink(a,WireWrongChip,0,0);
+    a={};a.slot=1;a.failures=3;runLink(a,WireIdFailure,2,2,5);
+    a.busyAfterNack=true;runLink(a,WireLostOwner,0,1);assert(linkModel.s.n==1 && busyMask==8);
+    a.busyAfterNack=false;a.stopLow=true;runLink(a,WireIdFailure,0,0);assert(wireError==WireIdle);
+    a.stopLow=false;a.s.conflict=true;runLink(a,WireIdFailure,0,0);assert(wireError==WireConflict);
+    a.s.conflict=false;a.s.stretch=305;runLink(a,WireIdFailure,0,0);assert(wireError==WireTimeout);
+    TouchWire<Slave> w;w.check=[](void *){return true;};
+    w.pins.nack=true;w.pins.lateAt=9;uint8_t out[5]={};
+    assert(!w.transfer(0x22,out,5) && w.fault==WireTimeout && !w.nackStopped);
+    puts("PASS GPIO board bias, settle, bounded NACK at all 6 stages, fresh double match, no retry on conflict, timeout, ID mismatch, failed STOP or lost owner");
+}
+
 static void wireTests() {
     using namespace trial;
     TouchWire<Slave> x;
@@ -489,6 +572,7 @@ static void cancellationTests() {
 
 static void inputTests() {
     wireTests();
+    linkTests();
     cancellationTests();
     using namespace x710input;
     uint8_t id[5]={'S','T',0x39,0x36,3};
@@ -544,6 +628,10 @@ static void inputTests() {
     refused(255u<<8,0,trial::ProtocolMismatch,"proto=255 ");
     refused(3u<<8,~0u,trial::InterfaceUnreadable,"[x710 input2] 25 ");
     trialSetup();xi=4;x710_io_start();assert(!started);
+    for(unsigned mode : {5u,6u}) {
+        trialSetup();buildTag="X710M168";xi=mode;x710_io_start();
+        assert(!started && !threadCount && !opened && !reads);
+    }
     trialSetup();xi=6;trialRun(trial::Identified);assert(!opened && !reads && !hidReports);
     trialSetup();se[GENI_IF_DISABLE/4]=1;se[0x640/4]=1;trialRun(trial::WireEngineBusy);
     assert(!prepares && trial::busyMask==8 && !trial::cleanupError);
@@ -573,7 +661,7 @@ static void inputTests() {
     trialRun(trial::BadFrame);
     assert(hidReports==5 && reads==33 && opened==closed && trial::hidFlags==31);
     puts("PASS integration: mock GENI chip handshake, scan command, calibration, system shortcut, click, release and exit");
-    puts("PASS X710M168 gated GENI and clock owner simulation, ID refusal, no power writes, HID failure and cleanup");
+    puts("PASS X710M169 gated GENI and clock owner simulation, ID refusal, no power writes, HID failure and cleanup");
 }
 
 int main() {

@@ -26,6 +26,8 @@ enum Stage : unsigned {Waiting=1,NoDisplay,NoMap,NoBoard,InUse,NoClock,NoProtoco
 static unsigned wirePath,wireError,hidFlags,busyMask,cleanupError;
 static void noteHid(unsigned flag){__atomic_fetch_or(&hidFlags,flag,__ATOMIC_RELEASE);}
 static bool identifyOnly;
+static unsigned idRetries;
+static unsigned idNackSlot; // 1..3 for first ID, 4..6 for second, zero if unavailable.
 static unsigned observedProtocol;
 static unsigned state;
 static void mark(Stage s) {__atomic_store_n(&state,unsigned(s),__ATOMIC_RELEASE);}
@@ -37,13 +39,29 @@ static unsigned report(char *out,unsigned n) {
     int k=snprintf(out,n,"[x710 input2] %u path=%u err=%u proto=%u hid=%u busy=%u cleanup=%u",stage,
         __atomic_load_n(&wirePath,__ATOMIC_RELAXED),__atomic_load_n(&wireError,__ATOMIC_RELAXED),proto,__atomic_load_n(&hidFlags,__ATOMIC_ACQUIRE),
         __atomic_load_n(&busyMask,__ATOMIC_RELAXED),__atomic_load_n(&cleanupError,__ATOMIC_RELAXED));
+    if(stage==WireIdFailure && k>0 && unsigned(k)<n) {
+        const unsigned slot=__atomic_load_n(&idNackSlot,__ATOMIC_RELAXED);
+        if(slot && slot<=6) {
+            const unsigned left=n-unsigned(k);
+            const int added=snprintf(out+k,left," idtry=%u nack=%u",(slot-1)/3+1,(slot-1)%3+1);
+            if(added<=0 || unsigned(added)>=left)return 0;
+            k+=added;
+        }
+    }
+    const unsigned retries=__atomic_load_n(&idRetries,__ATOMIC_RELAXED);
+    if(stage!=Waiting && retries && k>0 && unsigned(k)<n) {
+        const unsigned left=n-unsigned(k);
+        const int added=snprintf(out+k,left," retries=%u",retries);
+        if(added<=0 || unsigned(added)>=left)return 0;
+        k+=added;
+    }
     return k>0 && unsigned(k)<n?unsigned(k):0;
 }
 static bool enabled(bool &idOnly) {
     unsigned val=0;
     char tag[32]={};
     if(!PE_parse_boot_argn("xi",&val,sizeof val) || (val!=5 && val!=6) ||
-       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M168"))return false;
+       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M169"))return false;
     idOnly=val==6;
     const char *exclude[]={"keyboard","touch","touch-hid","bluetooth","wifi","swipe","ti",
                            "offline-hid-input","offline-hid-home","buttons","adsp","audio","dp"};
@@ -119,6 +137,8 @@ struct Session {
     }
     Stage startWire() {
         software=true;
+        __atomic_store_n(&idRetries,0u,__ATOMIC_RELAXED);
+        __atomic_store_n(&idNackSlot,0u,__ATOMIC_RELAXED);
         wire.owner=this;wire.check=[](void *ctx){return static_cast<Session *>(ctx)->unclaimed();};
         __atomic_store_n(&wirePath,2u,__ATOMIC_RELAXED);
         for(unsigned i=0;i<4;++i) {
@@ -127,9 +147,37 @@ struct Session {
         }
         if(!wire.pins.acquire(pads.p,oldCfg))return WirePinsBusy;
         if(!wire.idle())return WireLinesLow;
+        // Let the released bus settle. This is not evidence of rail state.
+        // Like the SM-X710 fts_read_reg path, cap attempts at three with
+        // 10 ms between them. Never retry an incomplete STOP or lost owner.
+        IOSleep(35);
+        for(unsigned retry=0;retry<3;++retry) {
+            if(retry)IOSleep(10);
+            if(!unclaimed() || !wire.pins.same(0) || !wire.pins.same(1)) {
+                wire.fault=WireOwner;return WireLostOwner;
+            }
+            if(!wire.idle())return WireLinesLow;
+            __atomic_store_n(&idRetries,retry,__ATOMIC_RELAXED);
+            const Stage result=readWirePair(retry==2);
+            if(result!=WireIdFailure || wire.fault!=WireNack || !wire.nackStopped || retry==2)
+                return result;
+        }
+        return WireIdFailure;
+    }
+    Stage readWirePair(bool last) {
+        // Drop any earlier success on NACK: two consecutive signatures
+        // are mandatory before either identification or input can succeed.
         for(unsigned i=0;i<2;++i) {
             uint8_t id[5]={};
-            if(!exchange(0x22,id,5))return WireIdFailure;
+            if(!exchange(0x22,id,5)) {
+                if(last && identifyOnly && wire.fault==WireNack) {
+                    // Each byte sent in this specific transaction has a unique value.
+                    const unsigned b=wire.rejectedByte;
+                    const unsigned step=b==0x92?1u:b==0x22?2u:b==0x93?3u:0u;
+                    if(step)__atomic_store_n(&idNackSlot,3*i+step,__ATOMIC_RELAXED);
+                }
+                return WireIdFailure;
+            }
             if(!x710input::signature(id))return WireWrongChip;
             IOSleep(5);
         }

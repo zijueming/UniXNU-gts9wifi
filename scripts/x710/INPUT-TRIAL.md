@@ -1,7 +1,7 @@
-# SM-X710 M16.8 input trial
+# SM-X710 M16.9 input trial
 
 The first menu entry keeps the M16.6 display and resource observer settings.
-Both other entries use X710M168, the same display path and the same kernel.
+Both other entries use X710M169, the same display path and the same kernel.
 Use the third entry (xi=6) first. It stops after two matching STM chip ID
 reads. It does not send a scan command or attach HID devices. Inspect
 SHLOG001 for identified, the selected path, and successful cleanup.
@@ -31,6 +31,16 @@ configuration. A timeout or contention aborts the transaction. A stalled
 controller or failed cleanup can require a reboot. Do not retry under a busy
 controller. The software path can add CPU load and has no hardware timing guarantee.
 
+### GPIO identification
+
+Use the dedicated I2C pull with the separate GPIO bias disabled, matching
+the active SDA/SCL settings in the board device tree. Sample both lines,
+allow 35 ms to settle, then recheck ownership and bus state. Only a NACK
+followed by a complete STOP, release and a valid deadline can start a
+new pair after 10 ms. Allow at most three pairs. Discard a partial match.
+A wrong signature, stuck line, timing fault or ownership loss stops the test.
+The wait is a trial margin. It cannot power a controller whose supply is off.
+
 ## Input
 
 After the landscape login window is steady, wait about 20 seconds. Hold
@@ -57,6 +67,12 @@ Successful submission does not establish desktop response.
 Busy bits 1, 2, 4, 8, 16 and 32 indicate a protocol change, active GENI,
 active DMA, pending GENI IRQ, pending DMA IRQ or IRQ pin ownership.
 The cleanup flag is separate from the failure stage.
+On an ID-only GPIO NACK, idtry=1 or 2 locates the read in the final pair.
+nack=1, 2 or 3 indicates the write address, ID command or read address.
+A trailing retries=1 or 2 counts additional pairs started on either GPIO
+entry. It is absent before a retry and in earlier versions. Repeated final
+snapshots describe one worker result. Use the matching M16.8 menu to
+decode older input2 logs, which cannot identify the rejected byte.
 The host tests simulate both edges of the wire protocol, failure exits,
 input cancellation and packet handling. Only real hardware can validate
 timing, chip state, orientation, UI response and keyboard availability.

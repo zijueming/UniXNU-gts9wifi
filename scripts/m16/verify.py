@@ -51,7 +51,7 @@ def verify(dest, source, loader, codec, bands=None):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    trial = info['version'] == 'M16.8'
+    trial = info['version'] == 'M16.9'
     board = trial or info['version'] == 'M16.6'
     paired = board or info['version'] == 'M16.5'
     io_probe = paired or info['version'] == 'M16.4'
@@ -95,13 +95,13 @@ def verify(dest, source, loader, codec, bands=None):
                 assert b.BOARD.encode() in k and b' board2 ' in k
                 if trial:
                     assert info['input_trial']=='opt-in' and not info['pointer_tested'] and not info['keyboard_tested']
-                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
+                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b'idtry=%u nack=%u',b'retries=%u',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
             assert info['default_args'] == new['entry'][0]['args']
     assert [e['id'] for e in new['entry']] == ['xnu','control',*extra,'reset','shutdown']
     for entry in new['entry'][2+len(extra):]:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.8')
+    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.9')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
     if bands:

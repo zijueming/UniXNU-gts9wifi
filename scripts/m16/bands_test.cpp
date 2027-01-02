@@ -18,7 +18,7 @@ extern uint64_t mach_absolute_time();
 #include <vector>
 static void *IOMalloc(size_t n) {return malloc(n);}
 static void IOFree(void *p,size_t) {free(p);}
-static unsigned modeArg,halfArg=2,dpuArg;
+static unsigned modeArg,halfArg=2,dpuArg,xiArg;
 static const char *tag;
 static bool PE_parse_boot_argn(const char *name,void *ptr,unsigned size) {
     if(!strcmp(name,"build-tag")) {
@@ -26,7 +26,7 @@ static bool PE_parse_boot_argn(const char *name,void *ptr,unsigned size) {
         strcpy(static_cast<char *>(ptr),tag);
     } else {
         assert(size==4);
-        *static_cast<unsigned *>(ptr)=!strcmp(name,"xi")?(!strcmp(tag,"X710M168")?5:1):!strcmp(name,"xb")?modeArg:!strcmp(name,"fb-half")?halfArg:dpuArg;
+        *static_cast<unsigned *>(ptr)=!strcmp(name,"xi")?xiArg:!strcmp(name,"xb")?modeArg:!strcmp(name,"fb-half")?halfArg:dpuArg;
     }
     return true;
 }
@@ -70,11 +70,12 @@ static void dump(unsigned count) {
 }
 int main(int argc,char **argv) {
     using namespace x710;
-    assert(argc==6);
+    assert(argc==7);
+    xiArg=unsigned(atoi(argv[6]));
     modeArg=unsigned(atoi(argv[1]));tag=argv[2];
     halfArg=unsigned(atoi(argv[3]));dpuArg=unsigned(atoi(argv[4]));
     assert(mode()==unsigned(atoi(argv[5])));
-    const bool wide=(!strcmp(tag,"X710M165") || !strcmp(tag,"X710M166") || !strcmp(tag,"X710M168")) && mode();
+    const bool wide=(!strcmp(tag,"X710M165") || !strcmp(tag,"X710M166") || !strcmp(tag,"X710M169")) && mode();
     assert(wideTest()==wide);
     if((!strcmp(tag,"X710M164") && mode()) || wide) {
         assert(combined());

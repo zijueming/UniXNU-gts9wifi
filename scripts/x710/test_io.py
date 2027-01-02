@@ -37,7 +37,7 @@ def exercise(out,tmp):
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'GeniI2c.c','-o','geni-arm.o')
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'QcomRpmh.c','-o','rpmh-arm.o')
     obj=(tmp/'probe.o').read_bytes()
-    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board2 '))
+    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board2 ',b'X710M169',b'idtry=%u nack=%u',b'retries=%u'))
     assert b'__mod_init_func' not in obj
     print('PASS arm64e Mach-O with mock XNU declarations, real GENI C object')
     print(run('llvm-size','probe.o','geni-arm.o','rpmh-arm.o').strip())
@@ -189,7 +189,7 @@ def menus(old,rows,observed,out):
     trial=tomllib.loads(inp.decode())
     assert trial['entry'][0]==current and trial['entry'][3:]==layout['entry'][2:]
     active=trial['entry'][1]
-    assert active['args']==current['args'].replace('X710M166','X710M168').replace('xi=1','xi=5')
+    assert active['args']==current['args'].replace('X710M166','X710M169').replace('xi=1','xi=5')
     chip=trial['entry'][2]
     assert chip['id']=='chip' and chip['args']==active['args'].replace('xi=5','xi=6')
     assert len(active['args'].encode())==995 and trial['boot']['default']=='xnu'
@@ -206,7 +206,40 @@ def menus(old,rows,observed,out):
     require_error(lambda:current_report(wire,chip))
     for code,name in [(29,'wire-engine-busy'),(31,'wire-lines-low'),(32,'wire-id-failure'),(35,'wire-read-failure'),(37,'event-received')]:
         assert current_report(wire.replace('17 path',str(code)+' path').replace('hid=31','hid=0'))['last']==name
-    prior=dict(active,args=active['args'].replace('X710M168','X710M167').replace('xi=5','xi=4'))
+    nack='[x710 input2] 32 path=2 err=4 proto=0 hid=0 busy=0 cleanup=0'
+    old_chip=dict(chip,args=chip['args'].replace('X710M169','X710M168'))
+    v8=dict(trial,entry=[current,old_chip,*trial['entry'][3:]])
+    def v8_report(line):
+        return analyze.analyze(capture(old_chip,line),v8)['input_trial']
+    assert v8_report(nack)['wire_error']=='nack' and 'id_attempt' not in v8_report(nack)
+    for attempt in (1,2):
+        for pos,location in enumerate(('address-write','id-command','address-read'),1):
+            line=f'{nack} idtry={attempt} nack={pos}'
+            require_error(lambda:current_report(line,chip))
+            require_error(lambda:current_report(line+' retries=1',chip))
+            line+=' retries=2'
+            parsed=current_report(line,chip)
+            assert parsed['id_attempt']==attempt and parsed['nack_at']==location
+            require_error(lambda:v8_report(line))
+            require_error(lambda:current_report(line,active))
+    for bad in (' idtry=0 nack=1',' idtry=2',' nack=2',' idtry=1 nack=4',' idtry=1 nack=1'*2):
+        require_error(lambda:current_report(nack+bad+' retries=2',chip))
+    for before,after in (('32 path','28 path'),('path=2','path=1'),('err=4','err=0'),('busy=0','busy=1')):
+        require_error(lambda:current_report(line.replace(before,after),chip))
+    success=wire.replace('17 path','28 path').replace('hid=31','hid=0')
+    for count in (1,2):
+        tail=f' retries={count}'
+        for value,item in [(wire,active),(nack,active),(nack.replace('err=4','err=2'),chip),(success,chip)]:
+            assert current_report(value+tail,item)['id_retries']==count
+        require_error(lambda:v8_report(success+tail))
+    for value in (nack,line+' retries=0',line+' retries=3',line+' retries=1 retries=2',
+                  success.replace('28 path','1 path')+tail,success.replace('path=2','path=1')+tail,
+                  success.replace('path=2','path=0'),success.replace('err=0','err=4'),
+                  success.replace('cleanup=0','cleanup=1'),nack+tail+' idtry=2 nack=3'):
+        require_error(lambda:current_report(value,chip))
+    print('PASS bounded GPIO retry counts on both entries and strict ID-only evidence')
+    print('PASS all six GPIO ID NACK locations, invalid suffixes, old logs and menu gates')
+    prior=dict(active,args=active['args'].replace('X710M169','X710M167').replace('xi=5','xi=4'))
     legacy=dict(trial,entry=[current,prior,*trial['entry'][3:]])
     def trial_report(line):
         return analyze.analyze(capture(prior,line),legacy)['input_trial']
@@ -226,7 +259,7 @@ def menus(old,rows,observed,out):
     print('PASS legacy stage 7 preserved, new GENI rejection codes and invalid protocol records')
     require_error(lambda:trial_report('[x710 input1] 17 2'))
     require_error(lambda:trial_report(row))
-    print('PASS M16.8 identifier and input entries, guarded status reporting, unchanged M16.6 default and no keystroke data')
+    print('PASS M16.9 identifier and input entries, guarded status reporting, unchanged M16.6 default and no keystroke data')
     upper=tomllib.loads(menu(65534).decode())
     assert max(len(e.get('args','')) for e in upper['entry'])<1000
     full=tomllib.loads(menu(0x1234).decode())

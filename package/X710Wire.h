@@ -5,7 +5,10 @@
 namespace x710io { namespace trial {
 enum WireError : unsigned { WireOk,WireIdle,WireTimeout,WireConflict,WireNack,WireOwner,WireInvalid };
 struct TouchPads {
-    static constexpr unsigned oe=1u<<9, pull=(1u<<13)|3u;
+    // gts9wifi runtime DT gpio44/45: bias-disable, qcom,i2c_pull, 2 mA.
+    // Qualcomm pinctrl-msm encodes the dedicated pull at bit 13; leave
+    // the separate GPIO bias field clear. Never force a released line high.
+    static constexpr unsigned oe=1u<<9, pull=1u<<13;
     volatile uint32_t *base=nullptr;
     unsigned initial[2]={},now[2]={},latch[2]={},saved=0;
     bool mayDrive[2]={};
@@ -105,6 +108,8 @@ template<class Pads> struct TouchWire {
     void *owner=nullptr;
     bool (*check)(void *)=nullptr;
     bool cleanStop=false;
+    bool nackStopped=false;
+    unsigned rejectedByte=0; // Internal only. Never publish arbitrary transfer data.
     bool owns(){return (check && check(owner)) || fail(WireOwner);}
     static constexpr unsigned data=0,clock=1;
     bool fail(WireError f){fault=f;return false;}
@@ -167,7 +172,9 @@ template<class Pads> struct TouchWire {
         for(unsigned mask=128;mask;mask>>=1)
             if(!bit(!(v&mask),(v&mask)!=0,sample))return false;
         if(!bit(false,false,sample))return false;
-        return !sample || fail(WireNack);
+        if(!sample)return true;
+        rejectedByte=v;
+        return fail(WireNack);
     }
     bool read(uint8_t &v,bool last) {
         if(!owns())return false;
@@ -184,7 +191,7 @@ template<class Pads> struct TouchWire {
         return true;
     }
     bool transfer(unsigned cmd,uint8_t *out,unsigned n) {
-        fault=WireOk;cleanStop=false;
+        fault=WireOk;cleanStop=false;rejectedByte=0;nackStopped=false;
         if(!((out && ((cmd==0x22 && n==5) || (cmd==0x60 && n==16) ||
                    (cmd==0x61 && n && n<=496 && !(n%16)))) || (!out && !n && cmd==0xa0)))
             return fail(WireInvalid);
@@ -196,10 +203,11 @@ template<class Pads> struct TouchWire {
         } else if(ok)ok=send(0) && send(1);
         if(ok || fault==WireNack || cleanStop) {
             const bool stopped=owns() && stop();
+            nackStopped=stopped && fault==WireNack;
             ok=ok && stopped;
         }
-        if(!pins.release())return fail(WireOwner);
-        if(ok && millis()>=deadline)return fail(WireTimeout);
+        if(!pins.release()){nackStopped=false;return fail(WireOwner);}
+        if((ok || nackStopped) && millis()>=deadline){nackStopped=false;return fail(WireTimeout);}
         return ok;
     }
 };
