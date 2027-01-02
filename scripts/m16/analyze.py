@@ -377,11 +377,12 @@ def fifo_report(evt):
                 requested_bytes=length, completed_bytes=done, clears=count)
 
 
-def touch_report(mask, code, menu_id, route, previous):
+def touch_report(mask, code, menu_id, route, previous, fixed=False, direct=False):
     """Decode cumulative milestones, without inferring any desktop response."""
-    # First scan, finger, both corners and a press must be observed in order.
+    # M16.16 goes from scan to finger to press without recording either corner.
     # A release and a drag can occur in either order across multiple presses.
-    require(mask in (0,1,3,7,15,31,63,95,127) and (mask & previous)==previous,
+    allowed=(0,1,3,0x13,0x33,0x53,0x73) if fixed else (0,1,3,7,15,31,63,95,127)
+    require(mask in allowed and (mask & previous)==previous,
             'invalid or regressing touch milestones')
     require(not mask or (menu_id=='control' and code!=38), 'touch activity outside pointer mode')
     if mask:
@@ -389,8 +390,18 @@ def touch_report(mask, code, menu_id, route, previous):
                 (route['path']=='gpio-i2c' and route['gpio_pairs'][-1:]==['matched-pair']),
                 'scan without chip identification')
     # The worker can add flags between sampling the stage and the mask.
-    minimum={16:1,37:3,17:15}.get(code,0)
-    require((mask & minimum)==minimum,'missing touch milestones for input stage')
+    if fixed:
+        require(code not in (16,37),'calibration stage in direct mode')
+        pointer=route['pointer_started']
+        require(not direct or (mask&1 and pointer and code!=14),'direct mode without scan or pointer')
+        require(code!=17 or direct,'active without a fixed orientation')
+        # The scan flag can be sampled before direct=2. A missing HID device
+        # can still observe a finger, but cannot issue pointer reports.
+        require(mask<=1 or direct or (mask==3 and code==14 and not pointer),
+                'finger activity without direct mode or no-hid evidence')
+    else:
+        minimum={16:1,37:3,17:15}.get(code,0)
+        require((mask & minimum)==minimum,'missing touch milestones for input stage')
     return dict(touch_mask=mask, scan_succeeded=bool(mask&1), finger_seen=bool(mask&2),
                 first_corner_accepted=bool(mask&4), calibration_complete=bool(mask&8),
                 press_submitted=bool(mask&16), release_submitted=bool(mask&32),
@@ -429,7 +440,8 @@ def analyze(data, menu):
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
     with_cal=summary['tag']=='X710M1615'
-    with_fifo=with_cal or summary['tag']=='X710M1614'
+    with_direct=summary['tag']=='X710M1616'
+    with_fifo=with_direct or with_cal or summary['tag']=='X710M1614'
     with_touch=with_fifo or summary['tag']=='X710M1613'
     with_init=with_touch or summary['tag']=='X710M1612'
     with_power=with_init or summary['tag']=='X710M1611'
@@ -453,6 +465,7 @@ def analyze(data, menu):
         observed_protocol=None
         chip_result=None
         touch_mask=cal_mask=0
+        direct_seen=False
         stages=[]
         for row in rows:
             reports=[s for s in row.splitlines() if s.startswith('[x710 ')]
@@ -462,6 +475,8 @@ def analyze(data, menu):
                 if current:
                     evt=re.search(r' evt=([0-9a-f]{8})\.([0-9a-f]{8})$',line)
                     if evt:line=line[:evt.start()]
+                    direct=line.endswith(' direct=2')
+                    if direct:line=line.removesuffix(' direct=2')
                     cal=re.search(r' cal=([0-9a-f]{2})$',line)
                     if cal:line=line[:cal.start()]
                     touch=re.search(r' touch=([0-9a-f]{2})$',line)
@@ -499,11 +514,16 @@ def analyze(data, menu):
                     require(bool(power)==(with_power and code not in (1,2)),'missing or unexpected rail data')
                     require(bool(init)==(with_init and code not in (1,2)),'missing or unexpected supply result')
                     require(bool(touch)==(with_touch and code not in (1,2)),'missing or unexpected touch milestones')
+                    require(not direct or (with_direct and touch),'unexpected direct mode')
+                    require(not direct_seen or direct,'lost direct mode')
+                    direct_seen=direct
                     if init and code==38:
                         require(not (busy or cleanup or flags),'supply refusal with input or cleanup activity')
                     if power:route.update(power_report(power,code,path,route.get('id_retries',0),err,suffix,init))
                     if touch:
-                        route.update(touch_report(int(touch[1],16),code,summary['menu_id'],route,touch_mask))
+                        route.update(touch_report(int(touch[1],16),code,summary['menu_id'],route,touch_mask,
+                                                  with_direct,direct))
+                        if with_direct:route['direct_rotation']=2 if direct else None
                         touch_mask=route['touch_mask']
                     if cal:
                         bits=int(cal[1],16)

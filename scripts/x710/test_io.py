@@ -37,7 +37,7 @@ def exercise(out,tmp):
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'GeniI2c.c','-o','geni-arm.o')
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'QcomRpmh.c','-o','rpmh-arm.o')
     obj=(tmp/'probe.o').read_bytes()
-    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board2 ',b'X710M1615',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b' init=%08x mid=%08x.%08x',b' touch=%02x',b' cal=%02x',b' evt=%08x.%08x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x'))
+    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board2 ',b'X710M1616',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b' init=%08x mid=%08x.%08x',b' touch=%02x',b' direct=2',b' evt=%08x.%08x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x'))
     assert b'__mod_init_func' not in obj
     print('PASS arm64e Mach-O with mock XNU declarations, real GENI C object')
     print(run('llvm-size','probe.o','geni-arm.o','rpmh-arm.o').strip())
@@ -177,6 +177,7 @@ def touch_tests(menu,clean):
     require_error(lambda:read(clean+' touch=00 evt=60210001.00100001',chip))
     print('PASS FIFO timeout reason, first/remaining selector, byte progress, clear count and invalid telemetry')
     good=record(17,15)
+    require_error(lambda:read(good+' direct=2'))
     for bad in [good[:-1],good+'0',good+' touch=0f',good[:-1]+'F',good.split(' touch=')[0],
                 good.replace('tries=700','tries=000'),good.replace('tries=700','tries=100'),
                 good.replace('init=abcd0300','init=abcd0301'),good.replace('80830708','00030708'),
@@ -189,6 +190,61 @@ def touch_tests(menu,clean):
             require_error(lambda:analyze.touch_report(mask,22,'control',route,0))
     require_error(lambda:analyze.touch_report(31,17,'control',route,63))
     print('PASS M16.15 pointer and ID menus, cumulative touch flags, scan and both calibration corners, strict refusals')
+
+
+
+def direct_tests(menu,clean):
+    active,chip,current=menu['entry']
+    assert [e['id'] for e in menu['entry']]==['control','chip','xnu']
+    assert menu['boot']==dict(default='control',timeout=3,rotate=10)
+    assert active['title']=='M16.16 TOUCH - direct single finger'
+    assert chip['title']=='M16.16 CHECK - STM ID only, no clicks'
+    def read(line,item=active):
+        return analyze.analyze(capture(item,line),menu)['input_trial']
+    def record(code,mask,hid=7):
+        base=clean.replace('28 path',f'{code} path').replace('hid=0',f'hid={hid}')
+        return f'{base} touch={mask:02x}'
+    direct=' direct=2'
+    assert read(clean+' touch=00',chip)['last']=='identified'
+    for suffix in ('',' touch=01',' touch=00 direct=2',' touch=01 direct=2'):
+        require_error(lambda:read(clean+suffix,chip))
+    for code in (1,2):
+        line=f'[x710 input2] {code} path=0 err=0 proto=0 hid=0 busy=0 cleanup=0'
+        assert 'touch_mask' not in read(line)
+        require_error(lambda:read(line+direct))
+    for mask in (1,3):
+        nohid=record(14,mask,1)
+        assert read(nohid)['direct_rotation'] is None
+        require_error(lambda:read(nohid+direct))
+    assert not read(record(34,0))['scan_succeeded']
+    assert read(record(35,1))['direct_rotation'] is None
+    for mask in (1,3,0x13,0x33,0x53,0x73):
+        line=record(17,mask,15 if mask&16 else 7)
+        report=read(line+direct)
+        assert report['last']=='active' and report['direct_rotation']==2
+        assert report['touch_mask']==mask and report['scan_succeeded']
+        assert not report['first_corner_accepted'] and not report['calibration_complete']
+        assert not report['desktop_response_verified'] and not report['keyboard_verified']
+        for bit,key in ((2,'finger_seen'),(16,'press_submitted'),(32,'release_submitted'),(64,'drag_submitted')):
+            assert report[key]==bool(mask&bit)
+        require_error(lambda:read(line))
+    line=record(17,1)+direct
+    fifo=line.replace('path=2','path=1').replace(' lines=5aaa check=0 fail=0','').replace('tries=700','tries=000')
+    assert read(fifo)['path']=='geni-fifo'
+    failed=record(35,3).replace('err=0','err=2')
+    evt=' evt=6122807b.20e000df'
+    assert read(failed+direct+evt)['last_fifo_fault']['completed_bytes']==223
+    for bad in [line[:-1],line[:-1]+'1',line+direct,line+' cal=01',line.replace(direct,' cal=01'),
+                line.replace('hid=7','hid=1'),line.replace('tries=700','tries=100'),
+                record(16,1)+direct,record(37,3)+direct,record(14,3)+direct,
+                record(35,0)+direct,record(35,3),record(17,15)+direct,failed+evt+direct]:
+        require_error(lambda:read(bad))
+    route=dict(path='gpio-i2c',gpio_pairs=['matched-pair'],pointer_started=True)
+    for mask in range(256):
+        if mask not in (0,1,3,0x13,0x33,0x53,0x73):
+            require_error(lambda:analyze.touch_report(mask,17,'control',route,0,True,True))
+    require_error(lambda:analyze.touch_report(0x13,17,'control',route,0x33,True,True))
+    print('PASS M16.16 direct rotation, no calibration, HID and scan guards, FIFO failures and ID-only isolation')
 
 
 def menus(old,rows,observed,out):
@@ -318,7 +374,7 @@ def menus(old,rows,observed,out):
     trial=tomllib.loads(inp.decode())
     assert trial['entry'][0]==current and trial['entry'][3:]==layout['entry'][2:]
     active=trial['entry'][1]
-    assert active['args']==current['args'].replace('X710M166','X710M1615').replace('xi=1','xi=5')
+    assert active['args']==current['args'].replace('X710M166','X710M1616').replace('xi=1','xi=5')
     chip=trial['entry'][2]
     assert chip['id']=='chip' and chip['args']==active['args'].replace('xi=5','xi=6')
     assert len(active['args'].encode())==len(chip['args'].encode())==996 and trial['boot']['default']=='xnu'
@@ -326,7 +382,7 @@ def menus(old,rows,observed,out):
     verify.service_test(service,[current['args'],active['args'],baseline5['args']],True)
     # Exercise the previous retry format on its own menu, including its strict suffix rules.
     def as9(e):
-        return dict(e,args=e['args'].replace('X710M1615','X710M169'))
+        return dict(e,args=e['args'].replace('X710M1616','X710M169'))
     v9=dict(trial,entry=[current,as9(active),as9(chip),*trial['entry'][3:]])
     def current_report(line,item=active):
         return analyze.analyze(capture(as9(item),line),v9)['input_trial']
@@ -340,7 +396,7 @@ def menus(old,rows,observed,out):
     for code,name in [(29,'wire-engine-busy'),(31,'wire-lines-low'),(32,'wire-id-failure'),(35,'wire-read-failure'),(37,'event-received')]:
         assert current_report(wire.replace('17 path',str(code)+' path').replace('hid=31','hid=0'))['last']==name
     nack='[x710 input2] 32 path=2 err=4 proto=0 hid=0 busy=0 cleanup=0'
-    old_chip=dict(chip,args=chip['args'].replace('X710M1615','X710M168'))
+    old_chip=dict(chip,args=chip['args'].replace('X710M1616','X710M168'))
     v8=dict(trial,entry=[current,old_chip,*trial['entry'][3:]])
     def v8_report(line):
         return analyze.analyze(capture(old_chip,line),v8)['input_trial']
@@ -373,7 +429,7 @@ def menus(old,rows,observed,out):
     print('PASS bounded GPIO retry counts on both entries and strict ID-only evidence')
     print('PASS all six GPIO ID NACK locations, invalid suffixes, old logs and menu gates')
     # Keep decoding the unmodified M16.10 records with their own arguments.
-    def as10(e):return dict(e,args=e['args'].replace('X710M1615','X710M1610'))
+    def as10(e):return dict(e,args=e['args'].replace('X710M1616','X710M1610'))
     v10=dict(trial,entry=[current,as10(active),as10(chip),*trial['entry'][3:]])
     def sample_report(line,item=chip):
         return analyze.analyze(capture(as10(item),line),v10)['input_trial']
@@ -421,7 +477,7 @@ def menus(old,rows,observed,out):
                 sample_line(31,1,'aaaa check=3 fail=6').replace(' lines=', ' retries=2 lines=')):
         require_error(lambda:sample_report(bad))
     print('PASS M16.10 per-line evidence, passive recovery, six guard codes and strict refusals')
-    prior=dict(active,args=active['args'].replace('X710M1615','X710M167').replace('xi=5','xi=4'))
+    prior=dict(active,args=active['args'].replace('X710M1616','X710M167').replace('xi=5','xi=4'))
     legacy=dict(trial,entry=[current,prior,*trial['entry'][3:]])
     def trial_report(line):
         return analyze.analyze(capture(prior,line),legacy)['input_trial']
@@ -448,9 +504,13 @@ def menus(old,rows,observed,out):
     assert m['entry']==[chip,current] and m['boot']==dict(default='chip',timeout=3,rotate=10)
     published=build.touch_first_menu(inp)
     (out/'touch-first.toml').write_bytes(published)
-    prior13=published.replace(b'X710M1615',b'X710M1613').replace(b'M16.15',b'M16.13')
+    assert build.sha(published)=='0f8afb8e400123998d7fd1e090909bd95c07cae7cd2b7478118a88147ebb41ed'
+    prior15=(published.replace(b'X710M1616',b'X710M1615').replace(b'M16.16',b'M16.15')
+                     .replace(b'direct single finger',b'calibrate two corners'))
+    assert build.sha(prior15)=='6a491422aa8773c6fe66780bb49f2d081b2a03a291106c3d5281608bae75ae17'
+    prior13=prior15.replace(b'X710M1615',b'X710M1613').replace(b'M16.15',b'M16.13')
     assert build.sha(prior13)=='fe59fa39df9a7234b19ac8ea016a355016a2ed8552903567f89239b8eab80e59'
-    prior14=published.replace(b'X710M1615',b'X710M1614').replace(b'M16.15',b'M16.14')
+    prior14=prior15.replace(b'X710M1615',b'X710M1614').replace(b'M16.15',b'M16.14')
     assert build.sha(prior14)=='71ef3c69e4bd0f1a7875736dc5b29b52afc6ee9da5728420f3a6951bb80763e3'
     automatic=tomllib.loads(published.decode())
     assert automatic['entry']==[active,chip,current]
@@ -458,12 +518,13 @@ def menus(old,rows,observed,out):
     require_error(lambda:build.build(None,None,None,touch_first=True,**opts))
     require_error(lambda:build.build(None,None,None,touch_first=True,id_first=True,input_trial=True,**opts))
     # Retain the original M16.12 two-entry release for the supply-only format.
-    slim12=slim.replace(b'M16.15',b'M16.12').replace(b'X710M1615',b'X710M1612')
+    slim12=slim.replace(b'M16.16',b'M16.12').replace(b'X710M1616',b'X710M1612')
     assert build.sha(slim12)=='ea156fc4fdbe1a216ed30c60ab5f6d86d352a889d6527bcc09f91eb5a959dae7'
     m12=tomllib.loads(slim12.decode())
     fresh=supply_tests(m12)
     require_error(lambda:analyze.analyze(capture(m12['entry'][0],fresh+' touch=00'),m12))
-    touch_tests(automatic,fresh)
+    touch_tests(tomllib.loads(prior15.decode()),fresh)
+    direct_tests(automatic,fresh)
     # Replay M16.11 using that release's chip arguments, with no M16.12 extension.
     previous=tomllib.loads(slim12.replace(b'M16.12',b'M16.11').replace(b'X710M1612',b'X710M1611').decode())
     def check11(text):return analyze.analyze(capture(previous['entry'][0],text),previous)['input_trial']

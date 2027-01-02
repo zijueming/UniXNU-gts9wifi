@@ -210,16 +210,17 @@ static void regWrite(void *ctx,uint32_t reg,uint32_t val) {
     } else if(cmd==0x60) {
         assert(length==16);++reads;
         if(sim==Gesture) {
-            // 100 ms between calls while IRQ is high. End with malformed FIFO.
+            // Test direct mode and the reserved shortcut, ending with malformed FIFO.
             if(reads==1 || reads==11 || reads==21 || reads==31)bytes[0]=0x40;
             if(reads==9 || reads==19 || reads==29 || reads==32)bytes[0]=0xc0;
             if(reads==1){bytes[2]=159;bytes[3]=15;}
             if(reads==11){bytes[1]=99;bytes[3]=240;}
+            if(reads==21){bytes[1]=99;bytes[2]=159;bytes[3]=255;}
             if(reads==31){bytes[1]=50;bytes[2]=80;}
             if(reads==33){bytes[0]=0x40;bytes[7]=32;}
             if(periodicC2 && !bytes[0] && !(reads%2)){bytes[0]=0xf3;bytes[1]=0xc2;}
         }
-        else if(sim==Overflow){bytes[0]=0x40;bytes[7]=32;}
+        else if(sim==Overflow || (sim==Empty && xi==5 && reads==61)){bytes[0]=0x40;bytes[7]=32;}
         else if(sim!=Empty && reads==1){bytes[0]=0x40;bytes[7]=1;}
         else if(sim!=Empty && reads==2){bytes[0]=0x80;bytes[1]=50;bytes[2]=80;}
         else if(sim!=Empty && reads==3){bytes[0]=0xc0;bytes[7]=1;}
@@ -429,13 +430,14 @@ extern "C" void *x710_pointer_open(void **keys,bool *driver){
     if(forceNoHid)return nullptr;
     opened+=2;*keys=&hidReports;return &opened;
 }
-static unsigned buttonDowns,buttonUps;
+static unsigned buttonDowns,buttonUps,lastPointerX,lastPointerY;
 static bool buttonHeld;
 extern "C" bool x710_pointer_emit(void *c,const uint8_t *b,unsigned n) {
     if(n==6) {
         if(!buttonHeld && b[1])++buttonDowns;
         if(buttonHeld && !b[1])++buttonUps;
         buttonHeld=b[1]!=0;
+        lastPointerX=b[2]+256*b[3];lastPointerY=b[4]+256*b[5];
     }
     assert((c==&opened && n==6 && b[0]==1) || (c==&hidReports && n==9 && b[0]==2));
     if(n==9)assert(!memcmp(b,x710input::panelOn,n) || !memcmp(b,x710input::panelOff,n));
@@ -447,10 +449,11 @@ extern "C" bool x710_pointer_emit(void *c,const uint8_t *b,unsigned n) {
 }
 extern "C" void x710_pointer_close(void *c){assert(c==&opened || c==&hidReports);++closed;}
 static void trialSetup() {
-    boardSetup();powerSetup(false);buildTag="X710M1615";xi=5;ti=0;
+    boardSetup();powerSetup(false);buildTag="X710M1616";xi=5;ti=0;
     trial::wirePath=trial::wireError=trial::hidFlags=trial::busyMask=trial::cleanupError=0;
     opened=closed=hidReports=setupCount=failSetup=centerReports=0;
-    periodicC2=false;trial::touchFlags=0;
+    periodicC2=false;trial::touchFlags=0;trial::directReady=0;
+    buttonDowns=buttonUps=lastPointerX=lastPointerY=0;buttonHeld=false;
     se[GENI_M_IRQ_EN/4]=se[GENI_SE_IRQ_EN/4]=0;
     pins[44*0x400+1]=pins[45*0x400+1]=1;
     gccRegs[0x52008/4]=0x81;
@@ -483,6 +486,12 @@ struct Slave {
         if(emptyReads)return scenario==10 && emptyReads==9?1:0;
         unsigned row=(reads-10)/16+1,j=(reads-10)%16;
         if(scenario==16 && row==2 && j==2)return 1;
+        if(scenario==17) {
+            // A normal first tap, delivered in a single 32-byte batch.
+            if(row==1)return j==0?0x40:j==1?50:j==2?40:j==7?1:0;
+            if(row==2)return j==0?0xc0:0;
+            return !j?0x40:j==7?32:0;
+        }
         if(scenario==15) {
             // Two long continuations during the first and second corner holds.
             // Populate the full batches with down-state coordinate updates.
@@ -629,17 +638,17 @@ static void reproduceTimeout() {
         char sample[256]={};
         assert(x710_io_report(sample,sizeof sample));
         if(scenario==10 || scenario==11) {
-            assert(trial::touchFlags==3 && trial::hidFlags==7 && !hidReports);
+            assert(trial::touchFlags==3 && trial::hidFlags==15 && hidReports==1);
             assert(clears==1 && injected==1 && !trial::wireError);
             assert(scenario==10?!emptyReads:staleReads>0);
         } else if(blocked) {
-            assert(trial::touchFlags==3 && trial::hidFlags==7 && !hidReports);
-            assert(trial::wireError==trial::WireTimeout && strstr(sample," touch=03 evt="));
+            assert(trial::touchFlags==3 && trial::hidFlags==15 && hidReports==(scenario==7?3u:1u));
+            assert(trial::wireError==trial::WireTimeout && strstr(sample," touch=03 direct=2 evt="));
             assert(clears==(scenario==7?2u:0u));
             if(scenario==7)assert(injected==3);
         } else {
-            assert(trial::touchFlags==127 && trial::hidFlags==15 && centerReports==1);
-            assert(!trial::wireError && strstr(sample," touch=7f") && !s.low[0] && !s.low[1]);
+            assert(trial::touchFlags==0x73 && trial::hidFlags==15 && !centerReports);
+            assert(!trial::wireError && strstr(sample," touch=73 direct=2") && !s.low[0] && !s.low[1]);
             if(scenario==5 || scenario==6 || scenario==8) {
                 assert(injected==1 && clears==1 && strstr(sample," evt="));
             } else {
@@ -648,7 +657,7 @@ static void reproduceTimeout() {
                 else assert(injected==1);
             }
         }
-        assert(!buttonHeld && buttonDowns==buttonUps && buttonUps==((blocked || scenario>=10)?0u:2u));
+        assert(!buttonHeld && buttonDowns==buttonUps && buttonUps==((blocked || scenario>=10)?0u:4u));
         if(trial::eventFault) {
             const auto ev=trial::eventFault;
             assert((ev>>56)==((scenario==4 || scenario==6)?0x61u:0x60u));
@@ -686,9 +695,9 @@ static void testLongGestures() {
     unsigned continuations=0;
     for(unsigned j=16;j<s.n;j+=3)if(s.sent[j+1]==0x61)++continuations;
     assert(continuations==2 && !clears && s.stops==33 && s.reads==858);
-    assert(trial::touchFlags==127 && trial::hidFlags==15 && centerReports==1);
+    assert(trial::touchFlags==0x73 && trial::hidFlags==15 && !centerReports);
     assert(!trial::eventFault && !trial::wireError && !trial::cleanupError && opened==closed);
-    assert(!buttonHeld && buttonDowns==2 && buttonUps==2);
+    assert(!buttonHeld && buttonDowns==4 && buttonUps==4);
     scenario=0;
     puts("PASS cold GPIO, 208/224-byte motion batches, two holds, hover, drag, tap, paired releases, no FIFO clear");
     scenario=16;
@@ -698,14 +707,24 @@ static void testLongGestures() {
     padStep=modelDelay;padWait=touchWait;
     trialRun(trial::BadFrame);
     padStep=nullptr;padWait=nullptr;
-    assert(!buttonDowns && !buttonUps && !hidReports && (trial::calFlags&2));
+    assert(buttonDowns==3 && buttonUps==3 && !buttonHeld && trial::directReady);
     char rec[256]={};
-    assert(x710_io_report(rec,sizeof rec) && strstr(rec," cal="));
-    trial::eventFault=0x6122807b20e000dfull;trial::calFlags=255;
-    assert(x710_io_report(rec,sizeof rec) && strstr(rec," cal=ff evt=6122807b.20e000df"));
+    assert(x710_io_report(rec,sizeof rec) && strstr(rec," direct=2") && !strstr(rec," cal="));
+    trial::eventFault=0x6122807b20e000dfull;
+    assert(x710_io_report(rec,sizeof rec) && strstr(rec," direct=2 evt=6122807b.20e000df"));
     assert(!x710_io_report(rec,strlen(rec)));
+    puts("PASS GPIO unexpected C2 cancels contact, direct mode retained, no stray click");
+    scenario=17;
+    trialSetup();powerSetup(true);xi=5;se[GENI_IF_DISABLE/4]=1;pins[25*0x400+1]=0;
+    linkModel={};linkModel.s.touchMode=true;
+    padStep=modelDelay;padWait=touchWait;
+    trialRun(trial::BadFrame);
+    padStep=nullptr;padWait=nullptr;
+    assert(!centerReports && hidReports==3 && buttonDowns==1 && buttonUps==1 && !buttonHeld);
+    assert(lastPointerX==x710io::normal(640,2559) && lastPointerY==x710io::normal(799,1599));
+    assert(trial::touchFlags==0x33 && trial::directReady && !trial::eventFault && !trial::cleanupError);
+    puts("PASS direct first tap without corners, same FIFO, mapped hover/press/release, no artificial center report");
     scenario=0;
-    puts("PASS GPIO C2 refusal, no false reports, combined calibration and event diagnostics");
 #endif
 }
 static void gpioInputTest() {
@@ -722,10 +741,10 @@ static void gpioInputTest() {
         assert(s.sent[j]==0x92 && s.sent[j+1]==0x60 && s.sent[j+2]==0x93);
     assert(s.stops==31 && s.reads==426 && !s.low[0] && !s.low[1]);
     assert(sent==2 && (trial::initReport&65535)==0x300 && trial::rounds==0x700);
-    assert(trial::touchFlags==127 && trial::hidFlags==15 && centerReports==1);
+    assert(trial::touchFlags==0x73 && trial::hidFlags==15 && !centerReports);
     assert(!trial::cleanupError && !trial::wireError && opened==closed);
     char sample[256];
-    assert(x710_io_report(sample,sizeof sample) && strstr(sample," touch=7f"));
+    assert(x710_io_report(sample,sizeof sample) && strstr(sample," touch=73 direct=2"));
     puts("PASS GPIO cold boot, 2 IDs, 3 exact scan writes, 26 FIFO events, C2 holds, pointer hover, tap, drag and release");
 }
 static void supplyTests() {
@@ -1133,6 +1152,7 @@ static void inputTests() {
         assert(strstr(text,expected));
         assert(!x710_io_report(text,8));
     };
+    refused(3u<<8,2,trial::InterfaceUnreadable,"[x710 input2] 25 ");
     refused(~0u,0,trial::RevisionUnreadable,"[x710 input2] 23 ");
     refused(0,1,trial::ProtocolMismatch,"proto=0 ");
     refused(1u<<8,0,trial::ProtocolMismatch,"proto=1 ");
@@ -1140,7 +1160,7 @@ static void inputTests() {
     refused(3u<<8,~0u,trial::InterfaceUnreadable,"[x710 input2] 25 ");
     trialSetup();xi=4;x710_io_start();assert(!started);
     for(unsigned mode : {5u,6u}) {
-        for(const char *prior : {"X710M168","X710M169","X710M1610","X710M1611","X710M1612","X710M1613","X710M1614","X710M161"}) {
+        for(const char *prior : {"X710M168","X710M169","X710M1610","X710M1611","X710M1612","X710M1613","X710M1614","X710M1615","X710M161"}) {
             trialSetup();buildTag=prior;xi=mode;x710_io_start();
             assert(!started && !threadCount && !opened && !reads);
         }
@@ -1169,7 +1189,15 @@ static void inputTests() {
         assert(setupCount==fail && !reads && !hidReports && !trial::touchFlags);
     }
     trialSetup();sim=Overflow;trialRun(trial::BadFrame);
-    trialSetup();sim=Empty;trialRun(trial::Stopped);assert(!hidReports);
+    trialSetup();sim=Empty;pins[25*0x400+1]=1;
+    trialRun(trial::BadFrame);
+    assert(!hidReports && reads==61 && clockTicks>=61000000 && clockTicks<62000000);
+    assert(trial::directReady && trial::touchFlags==1);
+    puts("PASS inactive IRQ: 61 safety polls over 61 seconds, zero reports, no calibration or pointer timeout");
+    trialSetup();sim=Empty;pins[25*0x400+1]=0;
+    trialRun(trial::BadFrame);
+    assert(!hidReports && reads==61 && clockTicks>=5700000 && clockTicks<6200000);
+    puts("PASS persistently low GPIO returning empty packets backs off to 100 ms");
     trial::Sink sink;bool driver=false;
     assert(sink.accessibility() && !hidReports && (trial::hidFlags&32u));
     sink.ctx=x710_pointer_open(&sink.keys,&driver);assert(sink.accessibility() && hidReports==2);
@@ -1177,16 +1205,16 @@ static void inputTests() {
     x710_pointer_close(sink.ctx);
     trialSetup();sim=Gesture;pins[25*0x400+1]=1;
     trialRun(trial::BadFrame);
-    assert(hidReports==6 && reads==33 && opened==closed && trial::hidFlags==31);
-    assert(centerReports>=1 && trial::touchFlags==63 && setupCount==3);
+    assert(hidReports==11 && reads==33 && opened==closed && trial::hidFlags==31);
+    assert(!centerReports && buttonDowns==3 && buttonUps==3 && trial::touchFlags==0x33 && setupCount==3);
     trialSetup();sim=Gesture;pins[25*0x400+1]=1;periodicC2=true;
     trialRun(trial::BadFrame);
-    assert(hidReports==6 && reads==33 && trial::touchFlags==63 && setupCount==3);
+    assert(hidReports==11 && reads==33 && trial::touchFlags==0x33 && setupCount==3);
     char statusLine[256];
-    assert(x710_io_report(statusLine,sizeof statusLine) && strstr(statusLine," touch=3f"));
-    puts("PASS double ID then 30/62/A0, FIFO failure stops, C2 interleave, calibration hover, press and release milestones");
-    puts("PASS integration: mock GENI chip handshake, scan command, calibration, system shortcut, click, release and exit");
-    puts("PASS X710M1615 gated GENI and clock owner simulation, ID refusal, inherited supply checks, HID failure and cleanup");
+    assert(x710_io_report(statusLine,sizeof statusLine) && strstr(statusLine," touch=33 direct=2"));
+    puts("PASS double ID then 30/62/A0, FIFO failure stops, C2 interleave, direct mode, press and release milestones");
+    puts("PASS integration: mock GENI chip handshake, scan command, direct input, system shortcut, click, release and exit");
+    puts("PASS X710M1616 gated GENI and clock owner simulation, ID refusal, inherited supply checks, HID failure and cleanup");
 }
 
 int main() {

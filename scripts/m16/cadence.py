@@ -15,7 +15,7 @@ def distribution(samples):
 
 
 def measure(report, first, last=None):
-    require(report['tag'] in ('X710M163A', 'X710M164', 'X710M165', 'X710M166', 'X710M167', 'X710M168', 'X710M169', 'X710M1610', 'X710M1611', 'X710M1612', 'X710M1613', 'X710M1614', 'X710M1615'), 'expected live desktop')
+    require(report['tag'] in ('X710M163A', 'X710M164', 'X710M165', 'X710M166', 'X710M167', 'X710M168', 'X710M169', 'X710M1610', 'X710M1611', 'X710M1612', 'X710M1613', 'X710M1614', 'X710M1615', 'X710M1616'), 'expected live desktop')
     bands = report['bands']
     require(first > 0 and not bands['malformed'], 'invalid sample or range')
     last = bands['last_seq'] if last is None else last

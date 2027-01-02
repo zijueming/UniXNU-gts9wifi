@@ -28,7 +28,7 @@ static unsigned wirePath,wireError,hidFlags,busyMask,cleanupError;
 static void noteHid(unsigned flag){__atomic_fetch_or(&hidFlags,flag,__ATOMIC_RELEASE);}
 static bool identifyOnly;
 // Monotonic facts only. No coordinates, event history or typed data.
-static unsigned touchFlags,calFlags;
+static unsigned touchFlags,directReady;
 // Last failed FIFO transaction only. No event bytes, coordinates or key data.
 static uint64_t eventFault;
 static void noteTouch(unsigned bits) {__atomic_fetch_or(&touchFlags,bits,__ATOMIC_RELEASE);}
@@ -36,7 +36,7 @@ static unsigned idRetries;
 static unsigned lineInfo; // first pre-mux, post-mux, settled, last guard, then check code
 static unsigned idNackSlot; // 1..3 for first ID, 4..6 for second, zero if unavailable.
 static unsigned observedProtocol;
-// Only the two explicitly gated M16.15 profiles may request a missing supply.
+// Only the two explicitly gated M16.16 profiles may request a missing supply.
 static unsigned powerData[6]={},rounds,initReport;
 static bool enabled(bool &idOnly);
 static bool initializeSupplies() {
@@ -104,16 +104,16 @@ static unsigned report(char *out,unsigned n) {
         if(added<=0 || unsigned(added)>=left)return 0;
         k+=added;
     }
+    const unsigned milestones=__atomic_load_n(&touchFlags,__ATOMIC_ACQUIRE);
     if(stage!=Waiting && stage!=NoDisplay && k>0 && unsigned(k)<n) {
         const unsigned left=n-unsigned(k);
-        const int added=snprintf(out+k,left," touch=%02x",__atomic_load_n(&touchFlags,__ATOMIC_ACQUIRE));
+        const int added=snprintf(out+k,left," touch=%02x",milestones);
         if(added<=0 || unsigned(added)>=left)return 0;
         k+=added;
     }
-    const unsigned cal=__atomic_load_n(&calFlags,__ATOMIC_ACQUIRE);
-    if(cal && stage!=Waiting && stage!=NoDisplay && k>0 && unsigned(k)<n) {
+    if((milestones&1u) && __atomic_load_n(&directReady,__ATOMIC_ACQUIRE) && stage!=Waiting && stage!=NoDisplay && k>0 && unsigned(k)<n) {
         const unsigned left=n-unsigned(k);
-        const int added=snprintf(out+k,left," cal=%02x",cal);
+        const int added=snprintf(out+k,left," direct=2");
         if(added<=0 || unsigned(added)>=left)return 0;
         k+=added;
     }
@@ -130,7 +130,7 @@ static bool enabled(bool &idOnly) {
     unsigned val=0;
     char tag[32]={};
     if(!PE_parse_boot_argn("xi",&val,sizeof val) || (val!=5 && val!=6) ||
-       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1615"))return false;
+       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1616"))return false;
     idOnly=val==6;
     const char *exclude[]={"keyboard","touch","touch-hid","bluetooth","wifi","swipe","ti",
                            "offline-hid-input","offline-hid-home","buttons","adsp","audio","dp"};
@@ -145,6 +145,9 @@ struct Sink {
     bool held=false,pressedBefore=false;
     Finger previous={};
     bool point(Finger p,bool pressed) {
+        // A clean press can share one FIFO with its release. Publish
+        // finger detection before either HID edge becomes visible.
+        noteTouch(2);
         uint8_t b[6];x710input::pointer(b,p,pressed);
         const bool ok=x710_pointer_emit(ctx,b,sizeof b);
         if(ok) {
@@ -352,7 +355,10 @@ struct Session {
         }
         const uint32_t disabled=p[GENI_IF_DISABLE/4];
         if(disabled==~0u)return InterfaceUnreadable;
+        // Samsung i2c-msm-geni.c uses GSI_ONLY on a disabled FIFO.
+        // Never repurpose SE DMA or change the mode of a live GPI engine.
         if(disabled&1u)return startWire();
+        if(disabled)return InterfaceUnreadable;
         __atomic_store_n(&wirePath,1u,__ATOMIC_RELAXED);
         if(!quiet(p))return Busy;
         const unsigned clock=p[GENI_CLK_CFG/4],scl=p[GENI_SCL_COUNTERS/4];
@@ -458,7 +464,7 @@ struct Session {
         if(error!=WireTimeout || resyncs>=2 || !wire.stoppedOk ||
            (delay!=Wire::ByteDeadline && delay!=Wire::EndDeadline))return WireReadFailure;
         // A partially consumed FIFO cannot be replayed. Drop the entire
-        // gesture, including any pending calibration corner, before clearing.
+        // gesture before clearing, retaining the board orientation.
         if(!surface.release(sink))return HidFailed;
         const auto rotation=surface.rotation;
         surface=x710input::Surface{};
@@ -476,18 +482,36 @@ struct Session {
     }
     Stage loop(Sink &sink,x710input::Surface &surface) {
         if(!scan())return software?WireScanFailure:NoScan;
-        mark(sink.ctx?Calibrate:NoHid);
+        if(sink.ctx) {
+            // SM-X710: invert native X and then swap axes. This matches
+            // landscape (y,1599-x) without a gesture or a synthetic click.
+            surface.rotation=2;
+            __atomic_store_n(&directReady,1u,__ATOMIC_RELEASE);
+            mark(Active);
+        } else mark(NoHid);
         const uint64_t start=millis();
-        unsigned idle=0;
+        uint64_t lastRead=start;
+        unsigned emptyLow=0;
+        unsigned rest=0;
         for(;;) {
-            IOSleep(10);
-            // Allow enough time for the operator to see the login window.
-            if(discardUntilEmpty && millis()-drainStart>2500)return BadFrame;
-            if(!surface.rotation && millis()-start>1800000)return sink.ctx?Stopped:NoHid;
+            // GPIO25 is active low. Sample it, not the I2C FIFO, while idle.
+            // Keep the 10 ms pace for release, cancellation and recovery.
+            const bool active=surface.count || surface.blocked || discardUntilEmpty;
+            unsigned delay=active?10u:25u;
+            if(!active && emptyLow>=4)delay=100u;
+            if(software && delay<rest)delay=rest;
+            IOSleep(delay);
+            rest=0;
+            const uint64_t now=millis();
+            if(discardUntilEmpty && now-drainStart>2500)return BadFrame;
+            if(!sink.ctx && now-start>30000)return NoHid;
             const auto irq=pads.p[25*0x400+1];
             if(irq==~0u || (pads.p[25*0x400]&0x23c))return BadMux;
-            if((irq&1) && ++idle<10)continue;
-            idle=0;
+            if(irq&1) {
+                emptyLow=0;
+                if(now-lastRead<(active?100u:1000u))continue;
+            }
+            lastRead=now;
             uint8_t data[eventBytes*batchMax]={};
             const uint64_t batchStart=millis();
             if(!readEvents(0x60,data,eventBytes)) {
@@ -497,15 +521,16 @@ struct Session {
             }
             // A queued cancel or second finger wins over the press timer.
             if(!data[0]) {
+                if(!(irq&1) && emptyLow<4)++emptyLow;
                 if(discardUntilEmpty) {
                     // Do not re-arm on contradictory "empty" packets.
                     for(unsigned j=1;j<eventBytes;++j)if(data[j])return BadFrame;
                     discardUntilEmpty=false;
                 }
                 if(!surface.tick(sink,millis()))return HidFailed;
-                if(surface.refusals)__atomic_fetch_or(&calFlags,surface.refusals,__ATOMIC_RELEASE);
                 continue;
             }
+            emptyLow=0;
             const unsigned n=data[7]&63u;
             if(n>=batchMax)return BadFrame;
             if(n && !readEvents(0x61,data+eventBytes,n*eventBytes)) {
@@ -527,17 +552,14 @@ struct Session {
                 }
                 continue;
             }
-            const bool calibrated=surface.rotation!=0;
-            if(!surface.batch(sink,data,(1+n)*eventBytes,millis(),batchStart))return surface.invalidFrame?BadFrame:HidFailed;
-            if(!calibrated && surface.refusals)__atomic_fetch_or(&calFlags,surface.refusals,__ATOMIC_RELEASE);
+            const uint64_t end=millis();
+            if(!surface.batch(sink,data,(1+n)*eventBytes,end,batchStart))return surface.invalidFrame?BadFrame:HidFailed;
             if(surface.seenFinger)noteTouch(2);
-            if(surface.pending)noteTouch(4);
-            if(surface.seenFinger && !surface.rotation)mark(EventReceived);
-            if(surface.rotation && !calibrated) {
-                noteTouch(12);
-                // Confirm calibration with a single hover at screen center.
-                if(!sink.point(Finger{1280,800,false},false))return HidFailed;
-                mark(Active);
+            // Limit repeated busy-polling bursts. Sleep between complete
+            // transactions only. Never yield mid-bit or extend an ACK window.
+            if(software && end>batchStart) {
+                const uint64_t cost=end-batchStart;
+                rest=unsigned(cost>160?40:cost/4);
             }
         }
     }
@@ -546,7 +568,7 @@ static void worker(void *,wait_result_t) {
     for(unsigned i=0;i<150 && native_legacy_transfer_calls<200;++i)IOSleep(500);
     if(native_legacy_transfer_calls<200){mark(NoDisplay);return;}
     __atomic_store_n(&touchFlags,0u,__ATOMIC_RELAXED);
-    __atomic_store_n(&calFlags,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&directReady,0u,__ATOMIC_RELAXED);
     __atomic_store_n(&eventFault,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&rounds,0u,__ATOMIC_RELAXED);
     if(!initializeSupplies()){mark(RailInactive);return;}

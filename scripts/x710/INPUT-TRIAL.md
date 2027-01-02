@@ -1,8 +1,8 @@
-# SM-X710 M16.15 single-finger input trial
+# SM-X710 M16.16 single-finger input trial
 
 The release uses --io-stage <prepared> --paired --board --input-trial --touch-first.
-The three-second countdown selects TOUCH (control, X710M1615, xi=5).
-CHECK (chip, X710M1615, xi=6) stops after two matching IDs, with no scan
+The three-second countdown selects TOUCH (control, X710M1616, xi=5).
+CHECK (chip, X710M1616, xi=6) stops after two matching IDs, with no scan
 or HID. The M16.6 observer (xnu, X710M166, xi=1) is unchanged. The
 highlight interval is ten seconds.
 
@@ -96,26 +96,32 @@ with only the expected remaining-event count and zero padding is ignored.
 Unknown mixtures can cancel input. No chip firmware is installed.
 See the [Samsung STM driver](https://github.com/samsung-sm8550-tab/android_kernel_samsung_sm8550/blob/038b7c0528e25fea9849b56df821649abdea1b23/drivers/input/touchscreen/stm/fts1ba90a/fts_ts.c#L1647-L1657).
 
-After the landscape login window is steady, wait about 20 seconds. Use
-one finger about 1 cm inside the top left, hold for about 1.4 seconds and lift.
-Within ten seconds hold the bottom right for about 1.4 seconds and lift.
-The calibration window lasts 30 minutes from scan start. On acceptance,
-the driver sends a hover at the center, without clicking. Tap a harmless
-target. To try a drag, hold for half a second, slide slowly and lift.
-Avoid the top-right corner during normal tests. A deliberate hold there
-requests Option-Command-F5 after calibration. This fixed shortcut cannot
-guarantee an on-screen keyboard. No password is needed for the test.
+On this board the active display is landscape. Invert native X and
+swap X/Y as in the [Tab S9 Wi-Fi Linux device tree](https://github.com/troikoss/gts9wifi-fedora/blob/main/kernel/files/sm8550-samsung-gts9wifi.dts).
+The transform (y,1599-x) is a board assumption pending physical verification.
+Once the desktop appears and scan setup has completed, try a single
+tap on an empty area. The first clean tap is live. There is no centering
+report or corner calibration. Avoid the power controls and the top-right
+hold shortcut. Never enter a secret during testing.
+
+GPIO25 uses the Samsung active-low indication. Sample at 25 ms when
+idle, with a 1 s fallback FIFO read, and back off on persistent empty
+low indications. A contact or recovery keeps the short interval.
+Long software transfers include a bounded sleep between batches.
+GENI FIFO remains preferred when available. For GSI-only hardware,
+keep the guarded software transport. Do not change DMA ownership.
+Reads still combine a one-byte STM command with a repeated START and
+the full reply. See the [Samsung GENI controller driver](https://github.com/samsung-sm8550-tab/android_kernel_samsung_sm8550/blob/038b7c0528e25fea9849b56df821649abdea1b23/drivers/i2c/busses/i2c-msm-geni.c#L665-L697).
 
 ## Diagnostics
 
 The input2 line has no coordinates, characters, or per-key counts.
 Use scripts/m16/analyze.py with the matching menu and binary log.
 Paths 0, 1 and 2 indicate pre-selection, GENI FIFO and GPIO I2C.
-Stage 28 means both IDs matched in the isolated test. In the full test
-16 means scan accepted, 37 a finger was seen and 17 calibration completed.
-The cumulative touch field is hexadecimal. Masks 01, 02, 04, 08 record
-successful scan setup transfers, a recognized finger, the first accepted
-corner and completed calibration. Masks 10, 20, 40 indicate submission
+Stage 28 means both IDs matched in the isolated test. Stage 17 and
+direct=2 indicate a ready pointer with fixed orientation after scan setup.
+Bits 01 and 02 of touch indicate successful scan and finger detection.
+Masks 04 and 08 are retired. Masks 10, 20, 40 indicate submission
 of a press, release and drag. A missing pointer HID can still produce
 scan and finger evidence at stage 14. An ACK alone does not prove events.
 HID bits 1, 2 and 4 indicate event driver load or presence, pointer start
@@ -147,7 +153,7 @@ The host tests simulate both edges of the wire protocol, failure exits,
 input cancellation and packet handling. Only real hardware can validate
 timing, chip state, orientation, UI response and keyboard availability.
 
-## M16.15 FIFO timeout recovery
+## M16.16 FIFO timeout recovery
 
 The first 16-byte 0x60 read retains its 54 ms deadline. The 0x61
 continuation gets a 48 ms progress window renewed on accepted bytes.
@@ -160,7 +166,7 @@ No clock or data line is driven high.
 Only a byte or final transfer deadline with confirmed STOP, release and
 a valid idle bus can request a FIFO clear. Discard both the first event
 and any partial continuation. Release a held button, discard the pending
-gesture and corner, and preserve an already established rotation. Send
+gesture, and retain the board orientation. Send
 62 at most twice per session. Restart at 60, drain to an all-zero packet
 within 2500 ms and wait for a new press. A stuck clock, lost ownership,
 NACK or missing STOP cannot enable this recovery.
@@ -173,18 +179,3 @@ word gives completed clears in 31..28, requested length in 27..16 and
 accepted bytes in 15..0. This is not a FIFO dequeue index. A clear
 does not confirm resynchronization. A release report can be issued for
 error cleanup. No coordinates or actual event contents are logged.
-
-## Calibration checks
-
-Measure the minimum hold from the end of the press batch to the start
-of the release batch. The transfer itself cannot supply the missing
-hold time. On completing calibration, ignore the rest of that batch
-before sending the center hover. A new press can start in a later read.
-
-Optional cal=hh records cumulative refusal reasons during calibration.
-Bits 01 and 02 flag mixed or non-normal input and an unexpected C2
-notice, respectively. Bit 04 covers overlapping presses or contacts.
-Bit 08 marks excess motion, 10 a short hold, 20 a long hold or timeout,
-40 a hold outside the two corners, and 80 repeating the same corner.
-The mask remains available after calibration. It carries no coordinates,
-gesture sequence, event payload, key values or contact counts.

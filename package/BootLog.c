@@ -3098,6 +3098,44 @@ static int prev_read(uint64_t rel, uint32_t n, void *dst) {return native_ufs_par
 static void *prev_alloc(size_t n) {return IOMallocAligned(n, LogBlock);}
 static void prev_release(void *p, size_t n) {IOFreeAligned(p, n);}
 
+// X710 TOUCH only. The existing writer owns this baseline. No sampler thread or device register access.
+extern uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
+struct x710_load_sample {uint64_t time, idle[8];};
+static int x710_load_arg(const char *name, unsigned want) {
+  unsigned value = 0;
+  return PE_parse_boot_argn(name, &value, sizeof value) && value == want;
+}
+static int x710_load_enabled(void) {
+  return (log_group_on & (1u << LogPower)) && !strcmp(boot_log_tag, "X710M1616") && &sheng_cpu_idle_mach &&
+         x710_load_arg("xi", 5) && x710_load_arg("xb", 1) && x710_load_arg("fb-half", 2) &&
+         x710_load_arg("dpu-scanout", 0) && x710_load_arg("usb", 0) && x710_load_arg("platform-sleep", 0);
+}
+// Both counters use Mach absolute ticks (zzye-sheng-cpu-idle.patch). Per-core idle in parts per
+// thousand, CPU 0 through 7. -1 means unknown, including a missing processor's zero counter.
+static size_t x710_load_append(struct x710_load_sample *last, char *out, size_t at, size_t cap) {
+  static const char format[] __attribute__((section("__DATA_CONST,__const"))) =
+    "[x710load] dt=%llu idle=%d,%d,%d,%d,%d,%d,%d,%d";
+  char row[96];
+  if (at >= cap || cap - at < sizeof row + 1) return at;
+  const uint64_t now = mach_absolute_time();
+  const uint64_t dt = last->time && now > last->time ? now - last->time : 0;
+  last->time = now;
+  int idle[8];
+  for (int c = 0; c < 8; ++c) {
+    const uint64_t before = last->idle[c], current = sheng_cpu_idle_mach(c);
+    last->idle[c] = current;
+    idle[c] = -1;
+    if (!dt || dt > UINT64_MAX / 1000 || !before || current < before) continue;
+    const uint64_t delta = current - before;
+    // Sequential reads can differ slightly in timing. Reject larger discontinuities.
+    if (delta <= dt + dt / 1000) idle[c] = delta >= dt ? 1000 : (int)(delta * 1000 / dt);
+  }
+  if (!dt || dt > UINT64_MAX / 1000) return at;
+  const int n = snprintf(row, sizeof row, format, (unsigned long long)dt,
+                         idle[0], idle[1], idle[2], idle[3], idle[4], idle[5], idle[6], idle[7]);
+  return n > 0 && (size_t)n < sizeof row ? put(out, at, cap, row, sizeof row) : at;
+}
+
 static void writer(void *arg, wait_result_t result) {
   (void)arg; (void)result;
   thread_set_thread_name(current_thread(), "boot_log");
@@ -3178,6 +3216,8 @@ static void writer(void *arg, wait_result_t result) {
   PE_parse_boot_argn("log-bluetooth", &bluetooth_log, sizeof bluetooth_log);
   const size_t hci_reserve = bluetooth_log >= 3 && &sheng_bluetooth_hci_dump ? 16384 : 0;
   boot_log_hci_on = hci_reserve != 0;
+  const int log_x710_load = x710_load_enabled();
+  struct x710_load_sample x710_last = {0};
   for (;;) {
     const uint64_t began = log_ticks();
     const unsigned now = (unsigned)((began - start) / f);
@@ -3241,6 +3281,8 @@ static void writer(void *arg, wait_result_t result) {
         text = put((char *)boot_log_buffer, text, LogSlotBlocks * LogBlock, sample, sizeof sample);
     }
     // Append complete records after existing groups, newest first. Never enlarge the slot.
+    if (log_x710_load)
+      text = x710_load_append(&x710_last, (char *)boot_log_buffer, text, LogSlotBlocks * LogBlock);
     if (log_display_on && &x710_band_report) {
       char row[224];
       unsigned cursor = 0;
