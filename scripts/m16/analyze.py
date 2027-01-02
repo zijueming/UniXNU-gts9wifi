@@ -258,6 +258,52 @@ def io_report(rows, tag, args):
     return result
 
 
+def line_report(encoded, code, err, retry):
+    '''Validate the ordered samples from the GPIO identification worker.'''
+    marks, point, failure = encoded.groups()
+    point = int(point)
+    before, configured, settled, guard = marks
+    valid = '569a'  # both pins readable, low or high
+    invalid = '7bdef'
+    require((point == 0) == (failure == '0'), 'missing or unexpected failed sample')
+    if point:
+        require(failure != 'a' or point == 4, 'idle lines reported as a line failure')
+    if code == 29:
+        require(marks == '0000' and not point and not err and not retry, 'engine already in use')
+    elif code == 30:
+        require(before != '0' and marks[1:] == '000' and not point and not err and not retry,
+                'bad pin acquisition record')
+    else:
+        require(before in valid and configured != '0', 'missing GPIO acquisition samples')
+        if point == 1:
+            require(configured in invalid and failure == configured and marks[2:] == '00' and not retry,
+                    'inconsistent post-configuration refusal')
+        else:
+            require(configured in valid and settled != '0' and guard != '0', 'incomplete guard samples')
+            if point == 2:
+                require(settled == guard and not retry, 'unexpected initial guard samples')
+            elif point == 3:
+                require(settled == 'a' and retry < 2, 'unexpected retry guard samples')
+            elif point == 4:
+                require(code == 36 and err == 5 and failure == guard and retry < 2 and
+                        (settled == 'a' or (settled == guard and not retry)), 'unexpected owner change')
+            else:
+                require(settled == guard == 'a', 'transfer without two released lines')
+            if point in (2, 3) and guard != 'a':
+                require(failure == guard, 'incorrect rejected guard sample')
+        require((code == 31) == (point in (1, 2, 3)) and (code != 31 or err == 1),
+                'line refusal inconsistent with stage')
+        require((code == 32 and err == 1) == (point == 5), 'bad ID transfer idle report')
+    states = ('not-sampled', 'low', 'high', 'invalid')
+    def pair(digit):
+        bits = int(digit, 16)
+        return dict(sda44=states[bits & 3], scl45=states[bits >> 2])
+    keys = ('before_mux', 'configured', 'settled', 'last_guard', 'failed_sample')
+    samples = dict(zip(keys, map(pair, marks + failure)))
+    return dict(line_samples=samples, line_check=('none', 'configured-invalid', 'settle', 'retry',
+                                                  'ownership', 'id-transfer')[point])
+
+
 def analyze(data, menu):
     summary, msg, rows = decode(data)
     lines = {m.groups() for row in rows for m in re.finditer(
@@ -289,7 +335,9 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    current=summary['tag'] in ('X710M168','X710M169')
+    with_lines=summary['tag']=='X710M1610'
+    with_retries=with_lines or summary['tag']=='X710M169'
+    current=with_retries or summary['tag']=='X710M168'
     trial=current or summary['tag']=='X710M167'
     route={}
     if current:
@@ -312,6 +360,8 @@ def analyze(data, menu):
             if reports:
                 line=reports[0]
                 if current:
+                    levels=re.search(r' lines=([05679abdef]{4}) check=([0-5]) fail=([05679abdef])$',line)
+                    if levels:line=line[:levels.start()]
                     retry=re.search(r' retries=([12])$',line)
                     if retry:line=line[:retry.start()]
                     suffix=re.search(r' idtry=([12]) nack=([123])$',line)
@@ -328,10 +378,15 @@ def analyze(data, menu):
                                driver_loaded=bool(flags&1),pointer_started=bool(flags&2),shortcut_started=bool(flags&4),
                                pointer_submitted=bool(flags&8),shortcut_submitted=bool(flags&16),shortcut_failed=bool(flags&32))
                     if retry:
-                        require(summary['tag']=='X710M169' and path==2 and code!=1,
+                        require(with_retries and path==2 and code!=1,
                                 'unexpected GPIO ID retry count')
                         route['id_retries']=int(retry[1])
-                    if summary['tag']=='X710M169' and summary['menu_id']=='chip':
+                    require(bool(levels)==(with_lines and path==2 and code!=1),'unexpected or missing line samples')
+                    if with_lines and 29<=code<=36:
+                        require(path==2,'wire stage outside GPIO path')
+                    if levels:
+                        route.update(line_report(levels,code,err,route.get('id_retries',0)))
+                    if with_retries and summary['menu_id']=='chip':
                         if code==28:
                             require(path in (1,2) and not (err or busy or cleanup),'inconsistent ID success')
                         if code==32 and err==4:
@@ -340,7 +395,7 @@ def analyze(data, menu):
                         require(chip_result is None or chip_result==reports[0],'changed terminal ID report')
                         if code!=1:chip_result=reports[0]
                     if suffix:
-                        require(summary['tag']=='X710M169' and summary['menu_id']=='chip' and
+                        require(with_retries and summary['menu_id']=='chip' and
                                 (code,path,err,proto,flags,busy)==(32,2,4,0,0,0),
                                 'unexpected GPIO ID NACK detail')
                         route.update(id_attempt=int(suffix[1]),
@@ -365,7 +420,7 @@ def analyze(data, menu):
         require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1',want}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168','X710M169')
+        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168','X710M169','X710M1610')
         prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
         if paired:

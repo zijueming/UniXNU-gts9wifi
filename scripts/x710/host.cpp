@@ -369,7 +369,7 @@ extern "C" bool x710_pointer_emit(void *c,const uint8_t *b,unsigned n) {
 }
 extern "C" void x710_pointer_close(void *c){assert(c==&opened || c==&hidReports);++closed;}
 static void trialSetup() {
-    boardSetup();buildTag="X710M169";xi=5;ti=0;
+    boardSetup();buildTag="X710M1610";xi=5;ti=0;
     trial::wirePath=trial::wireError=trial::hidFlags=trial::busyMask=trial::cleanupError=0;
     opened=closed=hidReports=0;
     se[GENI_M_IRQ_EN/4]=se[GENI_SE_IRQ_EN/4]=0;
@@ -457,7 +457,7 @@ static void modelDelay() {
 }
 static void modelWait(unsigned ms) {
     if(ms!=35 && ms!=10)return;
-    for(unsigned i=0;i<2;++i)assert(pins[(44+i)*0x400]==(1u<<13));
+    for(unsigned i=0;i<2;++i)assert(pins[(44+i)*0x400]==((1u<<13)|3u));
     auto &m=linkModel;
     if(ms==35){++m.settles;assert(!m.s.starts);}
     if(ms==10) {
@@ -511,6 +511,48 @@ static void linkTests() {
     w.pins.nack=true;w.pins.lateAt=9;uint8_t out[5]={};
     assert(!w.transfer(0x22,out,5) && w.fault==WireTimeout && !w.nackStopped);
     puts("PASS GPIO board bias, settle, bounded NACK at all 6 stages, fresh double match, no retry on conflict, timeout, ID mismatch, failed STOP or lost owner");
+}
+
+static unsigned lineCase,idleChecks;
+static void lateWait(unsigned ms) {
+    modelWait(ms);
+    if(ms==35) {
+        if(lineCase==1)pins[44*0x400+1]=1;
+        if(lineCase==2)pins[45*0x400+1]=0;
+        if(lineCase==3)pins[44*0x400+1]=~0u;
+    }
+    if(ms==10 && lineCase==4)pins[44*0x400+1]=0;
+}
+static void lateDelay() {
+    modelDelay();
+    if(!linkModel.settles && lineCase==1 && (pins[44*0x400]&3u)==3)pins[44*0x400+1]=0;
+    if(!linkModel.settles && lineCase==5 && (pins[45*0x400]&3u)==3)pins[45*0x400+1]=~0u;
+    if(linkModel.settles && lineCase==6 && ++idleChecks==2)pins[44*0x400+1]=0;
+    if(linkModel.settles && lineCase==7 && ++idleChecks==5)pins[45*0x400+1]=0;
+}
+static void sampleTests() {
+    using namespace trial;
+    assert(TouchPads::input(0)==0x2003 && TouchPads::nativeInput(0)==0x2000);
+    const Stage result[]={trial::Identified,trial::Identified,WireLinesLow,WireLostOwner,WireLinesLow,
+                          WireLinesLow,WireLinesLow,WireIdFailure};
+    const char *expected[]={"aaaa check=0 fail=0","a9aa check=0 fail=0","aa66 check=2 fail=6","aabb check=4 fail=b",
+                            "aaa9 check=3 fail=9","ae00 check=1 fail=e","aaaa check=2 fail=9","aaaa check=5 fail=6"};
+    for(lineCase=0;lineCase<8;++lineCase) {
+        trialSetup();xi=6;se[GENI_IF_DISABLE/4]=1;
+        linkModel={};idleChecks=0;padStep=lateDelay;padWait=lateWait;
+        if(lineCase==4){linkModel.slot=1;linkModel.failures=1;}
+        const bool blocked=lineCase==3 || lineCase==5;
+        trialRun(result[lineCase],!blocked);
+        padStep=nullptr;padWait=nullptr;
+        char text[256];assert(x710_io_report(text,sizeof text));
+        assert(strstr(text,expected[lineCase]));
+        assert(linkModel.s.n==(lineCase<2?6u:lineCase==4?1u:0u));
+        assert(!hidFlags && !opened && !reads && !prepares);
+        assert(cleanupError==unsigned(blocked));
+        assert(!(pins[44*0x400]&0x200u) && !(pins[45*0x400]&0x200u));
+        assert(linkModel.settles==(lineCase==5?0u:1u));
+    }
+    puts("PASS GPIO pull distinct from native QUP, passive low recovery, per-line samples, stuck SCL, invalid reads, retry guard");
 }
 
 static void wireTests() {
@@ -573,6 +615,7 @@ static void cancellationTests() {
 static void inputTests() {
     wireTests();
     linkTests();
+    sampleTests();
     cancellationTests();
     using namespace x710input;
     uint8_t id[5]={'S','T',0x39,0x36,3};
@@ -629,8 +672,10 @@ static void inputTests() {
     refused(3u<<8,~0u,trial::InterfaceUnreadable,"[x710 input2] 25 ");
     trialSetup();xi=4;x710_io_start();assert(!started);
     for(unsigned mode : {5u,6u}) {
-        trialSetup();buildTag="X710M168";xi=mode;x710_io_start();
-        assert(!started && !threadCount && !opened && !reads);
+        for(const char *prior : {"X710M168","X710M169","X710M161"}) {
+            trialSetup();buildTag=prior;xi=mode;x710_io_start();
+            assert(!started && !threadCount && !opened && !reads);
+        }
     }
     trialSetup();xi=6;trialRun(trial::Identified);assert(!opened && !reads && !hidReports);
     trialSetup();se[GENI_IF_DISABLE/4]=1;se[0x640/4]=1;trialRun(trial::WireEngineBusy);
@@ -661,7 +706,7 @@ static void inputTests() {
     trialRun(trial::BadFrame);
     assert(hidReports==5 && reads==33 && opened==closed && trial::hidFlags==31);
     puts("PASS integration: mock GENI chip handshake, scan command, calibration, system shortcut, click, release and exit");
-    puts("PASS X710M169 gated GENI and clock owner simulation, ID refusal, no power writes, HID failure and cleanup");
+    puts("PASS X710M1610 gated GENI and clock owner simulation, ID refusal, no power writes, HID failure and cleanup");
 }
 
 int main() {

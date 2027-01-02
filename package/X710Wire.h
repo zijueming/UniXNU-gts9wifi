@@ -5,14 +5,27 @@
 namespace x710io { namespace trial {
 enum WireError : unsigned { WireOk,WireIdle,WireTimeout,WireConflict,WireNack,WireOwner,WireInvalid };
 struct TouchPads {
-    // gts9wifi runtime DT gpio44/45: bias-disable, qcom,i2c_pull, 2 mA.
-    // Qualcomm pinctrl-msm encodes the dedicated pull at bit 13; leave
-    // the separate GPIO bias field clear. Never force a released line high.
-    static constexpr unsigned oe=1u<<9, pull=1u<<13;
+    // The DT describes native QUP mode. The software bus instead uses
+    // mux 0, where M16.8 saw both lines high with the GPIO pull-up too.
+    static constexpr unsigned oe=1u<<9, i2cPull=1u<<13, gpioPull=3u;
     volatile uint32_t *base=nullptr;
     unsigned initial[2]={},now[2]={},latch[2]={},saved=0;
     bool mayDrive[2]={};
-    static unsigned input(unsigned cfg) {return (cfg&~0x3ffu)|pull;}
+    static unsigned nativeInput(unsigned cfg) {return (cfg&~0x3ffu)|i2cPull;}
+    static unsigned input(unsigned cfg) {return nativeInput(cfg)|gpioPull;}
+    // Two bits per line: 0 unobserved, 1 low, 2 high, 3 invalid.
+    static unsigned sample(volatile uint32_t *pads,const unsigned *expected,bool released) {
+        unsigned pair=0;
+        for(unsigned i=0;i<2;++i) {
+            auto p=pads+(44+i)*0x400;
+            const unsigned cfg=p[0],io=p[1];
+            const bool bad=cfg!=expected[i] || (cfg&oe) || io==~0u ||
+                           (released && ((io&2u) || (p[2]&1u))) || p[0]!=cfg;
+            pair|=(bad?3u:1u+(io&1u))<<(2*i);
+        }
+        return pair;
+    }
+    unsigned releasedLevels() const {return sample(base,now,true);}
     volatile uint32_t *pin(unsigned i) const {return base+(44+i)*0x400;}
     bool same(unsigned i) const {
         auto p=pin(i);
@@ -121,9 +134,14 @@ template<class Pads> struct TouchWire {
         }
         return true;
     }
+    unsigned failedPair=0;
     bool idle() {
         for(unsigned i=0;i<4;++i) {
-            if(pins.level(data)!=1 || pins.level(clock)!=1)return fail(WireIdle);
+            const int sda=pins.level(data),scl=pins.level(clock);
+            if(sda!=1 || scl!=1) {
+                failedPair=(sda<0?3u:1u+unsigned(sda))|((scl<0?3u:1u+unsigned(scl))<<2);
+                return fail(WireIdle);
+            }
             IODelay(10);
         }
         return true;

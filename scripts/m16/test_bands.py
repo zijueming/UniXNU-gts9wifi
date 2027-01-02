@@ -112,7 +112,8 @@ def run_suite(gop, old, output):
         for xi in (5,6):
             assert run(1,build.INPUT,2,0,1,xi=xi)==live
             assert not run(1,build.INPUT,2,1,0,xi=xi)
-            assert not run(1,'X710M168',2,0,0,xi=xi)
+            for old_tag in ('X710M168','X710M169','X710M161'):
+                assert not run(1,old_tag,2,0,0,xi=xi)
         assert not run(1,build.INPUT,2,0,0)
         assert not run(1,build.BOARD,2,1,0)
         for opts in [(2,build.PAIRED,2,0),(1,build.PAIRED,2,1),(1,build.PAIRED,1,0),(1,build.PAIRED+'X',2,0)]:

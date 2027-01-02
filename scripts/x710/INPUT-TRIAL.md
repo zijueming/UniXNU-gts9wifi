@@ -1,7 +1,7 @@
-# SM-X710 M16.9 input trial
+# SM-X710 M16.10 input trial
 
 The first menu entry keeps the M16.6 display and resource observer settings.
-Both other entries use X710M169, the same display path and the same kernel.
+Both other entries use X710M1610, the same display path and the same kernel.
 Use the third entry (xi=6) first. It stops after two matching STM chip ID
 reads. It does not send a scan command or attach HID devices. Inspect
 SHLOG001 for identified, the selected path, and successful cleanup.
@@ -33,9 +33,12 @@ controller. The software path can add CPU load and has no hardware timing guaran
 
 ### GPIO identification
 
-Use the dedicated I2C pull with the separate GPIO bias disabled, matching
-the active SDA/SCL settings in the board device tree. Sample both lines,
-allow 35 ms to settle, then recheck ownership and bus state. Only a NACK
+The native GENI path retains the board's dedicated I2C pull and disabled
+GPIO bias. Software I2C uses GPIO mux 0 with the additional GPIO pull-up
+used in M16.8. In M16.9 the initial idle check could stop the worker before
+the settling delay. Now a readable low after acquisition gets 35 ms with
+both outputs disabled. Invalid reads abort. Recheck ownership and require
+both lines high over four samples before attempting a pair. Only a NACK
 followed by a complete STOP, release and a valid deadline can start a
 new pair after 10 ms. Allow at most three pairs. Discard a partial match.
 A wrong signature, stuck line, timing fault or ownership loss stops the test.
@@ -69,10 +72,22 @@ active DMA, pending GENI IRQ, pending DMA IRQ or IRQ pin ownership.
 The cleanup flag is separate from the failure stage.
 On an ID-only GPIO NACK, idtry=1 or 2 locates the read in the final pair.
 nack=1, 2 or 3 indicates the write address, ID command or read address.
-A trailing retries=1 or 2 counts additional pairs started on either GPIO
-entry. It is absent before a retry and in earlier versions. Repeated final
-snapshots describe one worker result. Use the matching M16.8 menu to
-decode older input2 logs, which cannot identify the rejected byte.
+The optional retries=1 or 2 counts additional pairs started on either GPIO
+entry since M16.9. Repeated final snapshots describe one worker result.
+
+M16.10 appends lines=ABCD check=N fail=E on GPIO reports after waiting.
+Each lowercase hex digit packs SDA (GPIO44, low two bits) and SCL (GPIO45,
+high two bits). Each pin uses 0 for unsampled, 1 for low, 2 for high and 3
+for invalid. Digit a means both high, 9 means SDA low, 6 means SCL low and
+5 means both low. A and B are before and after pin configuration, C is the
+first sample after settling and D is the most recent pre-pair sample.
+E captures the failing observation, which can differ from D if a later
+stability sample fails. Check 0 means no recorded line refusal, 1 invalid
+after configuration, 2 initial guard failure, 3 retry guard failure, 4
+ownership or configuration change and 5 an idle failure during ID transfer.
+A zero check alone cannot confirm identity. Require stage 28 and cleanup=0.
+Use the exact matching menu for each version, including M16.8 and M16.9.
+
 The host tests simulate both edges of the wire protocol, failure exits,
 input cancellation and packet handling. Only real hardware can validate
 timing, chip state, orientation, UI response and keyboard availability.

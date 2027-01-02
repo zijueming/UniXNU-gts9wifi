@@ -27,6 +27,7 @@ static unsigned wirePath,wireError,hidFlags,busyMask,cleanupError;
 static void noteHid(unsigned flag){__atomic_fetch_or(&hidFlags,flag,__ATOMIC_RELEASE);}
 static bool identifyOnly;
 static unsigned idRetries;
+static unsigned lineInfo; // first pre-mux, post-mux, settled, last guard, then check code
 static unsigned idNackSlot; // 1..3 for first ID, 4..6 for second, zero if unavailable.
 static unsigned observedProtocol;
 static unsigned state;
@@ -55,13 +56,21 @@ static unsigned report(char *out,unsigned n) {
         if(added<=0 || unsigned(added)>=left)return 0;
         k+=added;
     }
+    if(stage!=Waiting && __atomic_load_n(&wirePath,__ATOMIC_RELAXED)==2 && k>0 && unsigned(k)<n) {
+        const unsigned v=__atomic_load_n(&lineInfo,__ATOMIC_RELAXED);
+        const unsigned left=n-unsigned(k);
+        const int added=snprintf(out+k,left," lines=%x%x%x%x check=%u fail=%x",
+            (v>>12)&15,(v>>8)&15,(v>>4)&15,v&15,(v>>16)&15,(v>>20)&15);
+        if(added<=0 || unsigned(added)>=left)return 0;
+        k+=added;
+    }
     return k>0 && unsigned(k)<n?unsigned(k):0;
 }
 static bool enabled(bool &idOnly) {
     unsigned val=0;
     char tag[32]={};
     if(!PE_parse_boot_argn("xi",&val,sizeof val) || (val!=5 && val!=6) ||
-       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M169"))return false;
+       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1610"))return false;
     idOnly=val==6;
     const char *exclude[]={"keyboard","touch","touch-hid","bluetooth","wifi","swipe","ti",
                            "offline-hid-input","offline-hid-home","buttons","adsp","audio","dp"};
@@ -135,6 +144,22 @@ struct Session {
         if(!unclaimed()){wire.fault=WireOwner;return false;}
         return ok;
     }
+    unsigned samples=0,checkAt=0;
+    Stage guardLines(unsigned retry) {
+        // Never drive while waiting. Validate the engine and the pin
+        // configuration again after every yield, including the 35 ms wait.
+        const unsigned pair=wire.pins.releasedLevels();
+        if(!retry)samples|=pair<<4;
+        samples=(samples&~15u)|pair;
+        if(!unclaimed() || !wire.pins.same(0) || !wire.pins.same(1)) {
+            checkAt=4;wire.failedPair=pair;wire.fault=WireOwner;return WireLostOwner;
+        }
+        if(pair!=10 || !wire.idle()) {
+            if(pair!=10)wire.failedPair=pair;
+            checkAt=retry?3:2;wire.fault=WireIdle;return WireLinesLow;
+        }
+        return Waiting;
+    }
     Stage startWire() {
         software=true;
         __atomic_store_n(&idRetries,0u,__ATOMIC_RELAXED);
@@ -145,18 +170,25 @@ struct Session {
             if(!unclaimed())return WireEngineBusy;
             IODelay(50);
         }
+        const unsigned before=TouchPads::sample(pads.p,oldCfg,false);
+        samples=before<<12;
+        if((before&3u)==3 || (before>>2)==3)return WirePinsBusy;
         if(!wire.pins.acquire(pads.p,oldCfg))return WirePinsBusy;
-        if(!wire.idle())return WireLinesLow;
+        const unsigned initial=wire.pins.releasedLevels();
+        samples|=initial<<8;
+        // A low line may still rise. Reject invalid reads or a new
+        // owner immediately, but allow a passive settling period for low.
+        if((initial&3u)==3 || (initial>>2)==3) {
+            checkAt=1;wire.failedPair=initial;wire.fault=WireIdle;return WireLinesLow;
+        }
         // Let the released bus settle. This is not evidence of rail state.
         // Like the SM-X710 fts_read_reg path, cap attempts at three with
         // 10 ms between them. Never retry an incomplete STOP or lost owner.
         IOSleep(35);
         for(unsigned retry=0;retry<3;++retry) {
             if(retry)IOSleep(10);
-            if(!unclaimed() || !wire.pins.same(0) || !wire.pins.same(1)) {
-                wire.fault=WireOwner;return WireLostOwner;
-            }
-            if(!wire.idle())return WireLinesLow;
+            const Stage guard=guardLines(retry);
+            if(guard!=Waiting)return guard;
             __atomic_store_n(&idRetries,retry,__ATOMIC_RELAXED);
             const Stage result=readWirePair(retry==2);
             if(result!=WireIdFailure || wire.fault!=WireNack || !wire.nackStopped || retry==2)
@@ -170,6 +202,7 @@ struct Session {
         for(unsigned i=0;i<2;++i) {
             uint8_t id[5]={};
             if(!exchange(0x22,id,5)) {
+                if(wire.fault==WireIdle)checkAt=5;
                 if(last && identifyOnly && wire.fault==WireNack) {
                     // Each byte sent in this specific transaction has a unique value.
                     const unsigned b=wire.rejectedByte;
@@ -254,7 +287,7 @@ struct Session {
             auto cfg=pads.p+(44+i)*0x400;
             if(*cfg!=oldCfg[i])return BadMux;
             // QUP1 SE4, input/open-drain, no forced level. Preserve unrelated bits.
-            const unsigned proposed=TouchPads::input(oldCfg[i])|4u;
+            const unsigned proposed=TouchPads::nativeInput(oldCfg[i])|4u;
             *cfg=proposed;++pinned;
             if(*cfg!=proposed)return BadMux;
         }
@@ -305,7 +338,7 @@ struct Session {
         while(pinned) {
             unsigned i=--pinned;
             auto cfg=pads.p+(44+i)*0x400;
-            if(*cfg!=(TouchPads::input(oldCfg[i])|4u))return false;
+            if(*cfg!=(TouchPads::nativeInput(oldCfg[i])|4u))return false;
             *cfg=oldCfg[i]; if(*cfg!=oldCfg[i])return false;
         }
         if(voted) {
@@ -348,6 +381,7 @@ static void worker(void *,wait_result_t) {
     if(native_legacy_transfer_calls<200){mark(NoDisplay);return;}
     Session s;
     Stage result=s.open();
+    if(s.software)__atomic_store_n(&lineInfo,s.samples,__ATOMIC_RELAXED);
     if(result==Calibrate) {
         Sink sink;bool eventDriver=false;
         sink.ctx=x710_pointer_open(&sink.keys,&eventDriver);
@@ -364,6 +398,7 @@ static void worker(void *,wait_result_t) {
         }
     }
     if(s.software) {
+        __atomic_store_n(&lineInfo,s.samples|(s.checkAt<<16)|((s.checkAt?s.wire.failedPair:0u)<<20),__ATOMIC_RELAXED);
         __atomic_store_n(&wireError,unsigned(s.wire.fault),__ATOMIC_RELAXED);
         if(s.wire.fault==WireOwner)result=WireLostOwner;
     }
