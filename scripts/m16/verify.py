@@ -51,7 +51,7 @@ def verify(dest, source, loader, codec, bands=None):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    trial = info['version'] == 'M16.13'
+    trial = info['version'] == 'M16.14'
     id_first = trial and info['input_trial'] == 'id-only'
     touch_first = trial and info['input_trial'] == 'pointer'
     board = trial or info['version'] == 'M16.6'
@@ -111,7 +111,7 @@ def verify(dest, source, loader, codec, bands=None):
     for entry in actions:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.13')
+    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.14')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
     if bands:

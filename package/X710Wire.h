@@ -118,7 +118,12 @@ struct TouchPads {
 template<class Pads> struct TouchWire {
     Pads pins={};
     WireError fault=WireOk;
-    uint64_t deadline=0;
+    uint64_t deadline=0,startedAt=0;
+    bool eventRead=false,stoppedOk=false;
+    unsigned completedBytes=0;
+    enum DelayPoint : unsigned { NoDelay=0, SclWait, ByteDeadline, EndDeadline };
+    DelayPoint firstDelay=NoDelay;
+    void delayAt(DelayPoint where){if(firstDelay==NoDelay)firstDelay=where;}
     void *owner=nullptr;
     bool (*check)(void *)=nullptr;
     bool cleanStop=false;
@@ -151,12 +156,18 @@ template<class Pads> struct TouchWire {
     }
     bool rise(int *early=nullptr) {
         if(!set(clock,false))return false;
-        for(unsigned n=0;n<250;++n) {
+        // Only the event path permits a longer, still bounded, SCL stretch.
+        for(unsigned n=0;n<(eventRead?1000u:250u);++n) {
             int v=pins.level(clock);
             if(v<0)return fail(WireOwner);
             if(v) {if(early)*early=pins.level(data);IODelay(4+idExtraUs);return pins.level(clock)==1 || fail(WireConflict);}
+            if(eventRead && (n&31u)==31u) {
+                if(!owns())return false;
+                if(millis()>=deadline)break;
+            }
             IODelay(2);
         }
+        delayAt(SclWait);
         return fail(WireTimeout);
     }
     bool start(bool repeated) {
@@ -213,7 +224,7 @@ template<class Pads> struct TouchWire {
         if(!owns())return false;
         const bool expired=millis()>=deadline;
         if(!bit(!last && !expired,last || expired,sample))return false;
-        if(expired){cleanStop=true;return fail(WireTimeout);}
+        if(expired){delayAt(ByteDeadline);cleanStop=true;return fail(WireTimeout);}
         v=uint8_t(b);
         return true;
     }
@@ -222,21 +233,36 @@ template<class Pads> struct TouchWire {
         if(!((out && ((cmd==0x22 && n==5) || (cmd==0x60 && n==16) ||
                    (cmd==0x61 && n && n<=496 && !(n%16)))) || (!out && !n && (cmd==0x30 || cmd==0x62 || cmd==0xa0))))
             return fail(WireInvalid);
-        deadline=millis()+12+(n+2)/3;
+        eventRead=(cmd==0x60 || cmd==0x61);
+        firstDelay=NoDelay;stoppedOk=false;completedBytes=0;
+        startedAt=millis();
+        // Extra scheduling margin only for event FIFO reads. Keep the
+        // original ID, mode setup and zero-payload write timing unchanged.
+        deadline=startedAt+(eventRead?48u:12u)+(n+2)/3;
         bool ok=owns() && idle() && start(false) && send(0x92) && send(cmd);
         if(ok && out) {
             ok=start(true) && send(0x93);
-            for(unsigned i=0;ok && i<n;++i)ok=read(out[i],i+1==n);
+            for(unsigned i=0;ok && i<n;++i) {
+                ok=read(out[i],i+1==n);
+                if(ok)++completedBytes;
+            }
         } else if(ok && cmd==0x30)ok=send(0x61) && send(0);
         else if(ok && cmd==0xa0)ok=send(0) && send(1);
         // 0x62 (clear pending events) has no payload.
         if(ok || fault==WireNack || cleanStop) {
             const bool stopped=owns() && stop();
+            stoppedOk=stopped;
             nackStopped=stopped && fault==WireNack;
             ok=ok && stopped;
         }
         if(!pins.release()){nackStopped=false;return fail(WireOwner);}
-        if((ok || nackStopped) && millis()>=deadline){nackStopped=false;return fail(WireTimeout);}
+        if((ok || nackStopped) && millis()>=deadline) {
+            delayAt(EndDeadline);
+            // A late NACK is still a NACK. It must never enable FIFO recovery.
+            nackStopped=false;
+            if(eventRead && fault==WireNack)return false;
+            return fail(WireTimeout);
+        }
         return ok;
     }
 };

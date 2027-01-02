@@ -30,10 +30,10 @@ BAND_TAGS = ('X710M163A', 'X710M163B')
 COMBINED = 'X710M164'
 PAIRED = 'X710M165'
 BOARD = 'X710M166'
-INPUT = 'X710M1613'
-LAB_MENU = 'f92b7e0afb85c62ed036a986867dd49bb7a19774a49b79568ac9b861e5fe0dc7'
-ID_FIRST_MENU = 'e6123c3affa48d264100225033603323620b495b7e7119f34e6c2c5dbc6d4bea'
-TOUCH_FIRST_MENU = 'fe59fa39df9a7234b19ac8ea016a355016a2ed8552903567f89239b8eab80e59'
+INPUT = 'X710M1614'
+LAB_MENU = 'f390970a40f4f111dbf020a1106e3d863145a40c610b1b76f10ff31085689b0d'
+ID_FIRST_MENU = '1699735201707c52f80239ff2c6deef14de822224d2f7de834a0071c1fe86407'
+TOUCH_FIRST_MENU = '71ef3c69e4bd0f1a7875736dc5b29b52afc6ee9da5728420f3a6951bb80763e3'
 IO_TAGS = ('X710IOP', 'X710IOI', 'X710IOE')
 KERNEL = 'kernel.macho'
 IMAGE = 'Mu-gts9wifi-M16.1-display-boot.img'
@@ -128,8 +128,8 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
             entries[:2] = [('xnu', 'M16.6 - STM and Wi-Fi resource check', BOARD),
                            ('control', 'M16.5 settings - same kernel', PAIRED)]
             if input_trial:
-                entries[1]=('control','M16.13 TOUCH - calibrate two corners',INPUT)
-                entries.append(('chip','M16.13 CHECK - STM ID only, no clicks',INPUT))
+                entries[1]=('control','M16.14 TOUCH - calibrate two corners',INPUT)
+                entries.append(('chip','M16.14 CHECK - STM ID only, no clicks',INPUT))
         else:
             entries += [('observe', 'X710 - inspect touch and PCIe (read only)', IO_TAGS[0]),
                         ('identify', 'X710 - read STM ID and inspect PCIe', IO_TAGS[1])]
@@ -167,7 +167,7 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
 
 def _trial_menu(raw, touch):
     """Keep complete lab entries, omitting the actions and optionally the pointer test."""
-    check(sha(raw) == LAB_MENU, 'expected exact M16.13 lab template')
+    check(sha(raw) == LAB_MENU, 'expected exact M16.14 lab template')
     lab = tomllib.loads(raw.decode('ascii'))
     sep = b'[[entry]]\n'
     header, observer, control, chip, _, _ = raw.split(sep)
@@ -289,7 +289,7 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
     if io_probe:
         version = 'M16.6' if board else ('M16.5' if paired else 'M16.4')
     if input_trial:
-        version = 'M16.13'
+        version = 'M16.14'
     header, shim, packed, dtb = unpack_boot(boot)
     original = split_chunks(packed)
     dest.mkdir(exist_ok=False, parents=True)
@@ -393,7 +393,7 @@ if __name__ == '__main__':
     parser.add_argument('--touch-id', type=lambda s:int(s,0), help='previously measured STM ID for the optional event test')
     parser.add_argument('--paired', action='store_true', help='M16.5 A/B for aligned 64-bit framebuffer writes')
     parser.add_argument('--board', action='store_true', help='M16.6 read-only SM-X710 resource check')
-    parser.add_argument('--input-trial',action='store_true',help='M16.13 laboratory template with separate input and ID tests')
+    parser.add_argument('--input-trial',action='store_true',help='M16.14 laboratory template with separate input and ID tests')
     release = parser.add_mutually_exclusive_group()
     release.add_argument('--touch-first',action='store_true',help='publish the pointer trial, ID check and M16.6 observer')
     release.add_argument('--id-first',action='store_true',help='publish only the default STM ID check and M16.6 observer')

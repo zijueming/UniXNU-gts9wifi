@@ -1,8 +1,8 @@
-# SM-X710 M16.13 single-finger input trial
+# SM-X710 M16.14 single-finger input trial
 
 The release uses --io-stage <prepared> --paired --board --input-trial --touch-first.
-The three-second countdown selects TOUCH (control, X710M1613, xi=5).
-CHECK (chip, X710M1613, xi=6) stops after two matching IDs, with no scan
+The three-second countdown selects TOUCH (control, X710M1614, xi=5).
+CHECK (chip, X710M1614, xi=6) stops after two matching IDs, with no scan
 or HID. The M16.6 observer (xnu, X710M166, xi=1) is unchanged. The
 highlight interval is ten seconds.
 
@@ -146,3 +146,27 @@ Use the exact matching menu for each version, including M16.8 and M16.9.
 The host tests simulate both edges of the wire protocol, failure exits,
 input cancellation and packet handling. Only real hardware can validate
 timing, chip state, orientation, UI response and keyboard availability.
+
+## M16.14 FIFO timeout recovery
+
+Only 60 and 61 event reads get extra timing margin. The event deadline
+is 48 + ceil(bytes / 3) milliseconds. Clock stretching is bounded by
+1000 samples with a 2 microsecond delay and regular ownership checks.
+No clock or data line is driven high.
+
+Only a byte or final transfer deadline with confirmed STOP, release and
+a valid idle bus can request a FIFO clear. Discard both the first event
+and any partial continuation. Release a held button, discard the pending
+gesture and corner, and preserve an already established rotation. Send
+62 at most twice per session. Restart at 60, drain to an all-zero packet
+within 2500 ms and wait for a new press. A stuck clock, lost ownership,
+NACK or missing STOP cannot enable this recovery.
+
+Optional evt=hhhhhhhh.llllllll records the last failed FIFO read. In the
+high word, bits 31..24 are the command, 23..20 the original WireError,
+19..16 the first delay category (0 none, 1 SCL, 2 byte, 3 end), 15 a
+verified STOP and 14..0 elapsed milliseconds saturated at 32767. The low
+word gives completed clears in 31..28, requested length in 27..16 and
+accepted bytes in 15..0. This is not a FIFO dequeue index. A clear
+does not confirm resynchronization. A release report can be issued for
+error cleanup. No coordinates or actual event contents are logged.

@@ -429,7 +429,14 @@ extern "C" void *x710_pointer_open(void **keys,bool *driver){
     if(forceNoHid)return nullptr;
     opened+=2;*keys=&hidReports;return &opened;
 }
+static unsigned buttonDowns,buttonUps;
+static bool buttonHeld;
 extern "C" bool x710_pointer_emit(void *c,const uint8_t *b,unsigned n) {
+    if(n==6) {
+        if(!buttonHeld && b[1])++buttonDowns;
+        if(buttonHeld && !b[1])++buttonUps;
+        buttonHeld=b[1]!=0;
+    }
     assert((c==&opened && n==6 && b[0]==1) || (c==&hidReports && n==9 && b[0]==2));
     if(n==9)assert(!memcmp(b,x710input::panelOn,n) || !memcmp(b,x710input::panelOff,n));
     if(n==6 && !b[1]) {
@@ -440,7 +447,7 @@ extern "C" bool x710_pointer_emit(void *c,const uint8_t *b,unsigned n) {
 }
 extern "C" void x710_pointer_close(void *c){assert(c==&opened || c==&hidReports);++closed;}
 static void trialSetup() {
-    boardSetup();powerSetup(false);buildTag="X710M1613";xi=5;ti=0;
+    boardSetup();powerSetup(false);buildTag="X710M1614";xi=5;ti=0;
     trial::wirePath=trial::wireError=trial::hidFlags=trial::busyMask=trial::cleanupError=0;
     opened=closed=hidReports=setupCount=failSetup=centerReports=0;
     periodicC2=false;trial::touchFlags=0;
@@ -462,6 +469,8 @@ static void trialRun(trial::Stage expected,bool restore=true) {
 }
 // Simulated pull-ups and a slave at address 0x49. Track individual
 // clock edges, ACK ownership, repeated START and final NACK + STOP.
+static unsigned scenario=0;
+static unsigned injected=0,clears=0,emptyReads=0,staleReads=0,stretchSamples=0;
 struct Slave {
     bool low[2]={},slaveLow=false,rx=false,nack=false,conflict=false;
     unsigned starts=0,stops=0,rises=0,bit=0,byte=0,n=0,reads=0,stretch=0;
@@ -470,8 +479,11 @@ struct Slave {
     bool touchMode=false;
     uint8_t nextByte() const {
         if(!touchMode || reads<10)return response[reads%5];
+        if(staleReads)return staleReads%16==0?0x40:0;
+        if(emptyReads)return scenario==10 && emptyReads==9?1:0;
         unsigned row=(reads-10)/16+1,j=(reads-10)%16;
         assert(row<=26);
+        if((scenario==2 || scenario==4 || (scenario==6 && !injected)) && row==2 && j==7)return 1;
         // Two 0.8 s corner holds, one drag, one tap, then malformed input
         // so the production driver exits, closes HID and releases the bus.
         if(row==1 || row==11) {
@@ -500,6 +512,14 @@ struct Slave {
         if(i && pull)slaveLow=false;
         if(i && !pull) {
             ++rises;
+            // Deliberately pause the simulated host while reading event data.
+            if(touchMode && rx && !emptyReads && bit==3 && !staleReads) {
+                const unsigned at=scenario==8?10+22*16+1:(scenario==2 || scenario==6)?43u:27u;
+                if(reads==at && (!injected || scenario==7)) {
+                    if(scenario==1 || scenario==2){++injected;clockTicks+=22000;}
+                    if((scenario>=5 && scenario<=8) || scenario==10 || scenario==11){++injected;clockTicks+=72000;}
+                }
+            }
             if(rises==lateAt)clockTicks+=1000000;
             if(bit<8) {
                 if(rx)slaveLow=!(nextByte()&(128u>>bit));
@@ -508,11 +528,20 @@ struct Slave {
                 ++bit;
             } else {
                 if(rx) {
-                    ++reads;
+                    if(staleReads)--staleReads;
+                    else if(emptyReads)--emptyReads;
+                    else ++reads;
                     if(!low[0]){lastNack=reads;rx=false;}
                 } else {
                     assert(n<sizeof sent);
                     sent[n++]=uint8_t(byte);
+                    if(touchMode && byte==0x62 && reads>10) {
+                        ++clears;
+                        // Model losing partial FIFO data on clear, a stale
+                        // packet already in flight and then a quiet interval.
+                        reads=scenario==8?10+23*16:10;
+                        staleReads=scenario==11?16*30:16;emptyReads=16;
+                    }
                     slaveLow=!nack;
                     if(byte==0x93 && !nack)rx=true;
                 }
@@ -522,6 +551,11 @@ struct Slave {
         return true;
     }
     int level(unsigned i) {
+        if(touchMode && i && !low[i] && scenario==9 && rx && reads==27 && bit==4 && stretchSamples<350) {
+            ++stretchSamples;return 0;
+        }
+        if(touchMode && i && !low[i] && (scenario==3 || scenario==4) && rx &&
+           reads==(scenario==3?27u:43u) && bit==4)return 0;
         if(i && !low[i] && rises==1 && stretch){--stretch;return 0;}
         return !low[i] && (i || !slaveLow);
     }
@@ -562,6 +596,64 @@ static void modelWait(unsigned ms) {
 }
 static void touchWait(unsigned ms) {
     if(ms==35)modelWait(ms);
+}
+static void reproduceTimeout() {
+    for(scenario=1;scenario<=11;++scenario) {
+        injected=clears=emptyReads=staleReads=stretchSamples=0;
+        buttonDowns=buttonUps=0;buttonHeld=false;
+        trialSetup();powerSetup(true);xi=5;se[GENI_IF_DISABLE/4]=1;pins[25*0x400+1]=1;
+        linkModel={};linkModel.s.touchMode=true;
+        padStep=modelDelay;padWait=touchWait;
+        const bool blocked=scenario==3 || scenario==4 || scenario==7;
+        trialRun(blocked?trial::WireReadFailure:trial::BadFrame);
+        padStep=nullptr;padWait=nullptr;
+        auto &s=linkModel.s;
+        assert(trial::rounds==0x700 && !trial::cleanupError && opened==closed);
+        char sample[256]={};
+        assert(x710_io_report(sample,sizeof sample));
+        if(scenario==10 || scenario==11) {
+            assert(trial::touchFlags==3 && trial::hidFlags==7 && !hidReports);
+            assert(clears==1 && injected==1 && !trial::wireError);
+            assert(scenario==10?!emptyReads:staleReads>0);
+        } else if(blocked) {
+            assert(trial::touchFlags==3 && trial::hidFlags==7 && !hidReports);
+            assert(trial::wireError==trial::WireTimeout && strstr(sample," touch=03 evt="));
+            assert(clears==(scenario==7?2u:0u));
+            if(scenario==7)assert(injected==3);
+        } else {
+            assert(trial::touchFlags==127 && trial::hidFlags==15 && centerReports==1);
+            assert(!trial::wireError && strstr(sample," touch=7f") && !s.low[0] && !s.low[1]);
+            if(scenario==5 || scenario==6 || scenario==8) {
+                assert(injected==1 && clears==1 && strstr(sample," evt="));
+            } else {
+                assert(!clears && !trial::eventFault && !strstr(sample," evt="));
+                if(scenario==9)assert(stretchSamples==350);
+                else assert(injected==1);
+            }
+        }
+        assert(!buttonHeld && buttonDowns==buttonUps && buttonUps==((blocked || scenario>=10)?0u:2u));
+        if(trial::eventFault) {
+            const auto ev=trial::eventFault;
+            assert((ev>>56)==((scenario==4 || scenario==6)?0x61u:0x60u));
+            assert(((ev>>48)&15)==((scenario==3 || scenario==4)?1u:2u));
+            assert(((ev>>28)&15)==clears);
+            assert(((ev>>16)&4095)==16 && (ev&65535)==1);
+        }
+        for(unsigned i=16;i+1<s.n;) {
+            assert(s.sent[i]==0x92);
+            if(s.sent[i+1]==0x62) {
+                assert(i+3<s.n && s.sent[i+2]==0x92 && s.sent[i+3]==0x60);
+                i+=2;
+            } else {
+                assert((s.sent[i+1]==0x60 || s.sent[i+1]==0x61) && s.sent[i+2]==0x93);
+                i+=3;
+            }
+        }
+        printf("PASS fault simulation %u, injected %u, clears %u, touch %02x, HID %u\n",
+                scenario,injected,clears,trial::touchFlags,hidReports);
+    }
+    injected=clears=emptyReads=staleReads=stretchSamples=0;
+    scenario=0;
 }
 static void gpioInputTest() {
     trialSetup();powerSetup(true);xi=5;se[GENI_IF_DISABLE/4]=1;pins[25*0x400+1]=1;
@@ -800,6 +892,7 @@ static void inputTests() {
     assert(!trial::supply::ready(0xffffff07u,0) && !trial::supply::ready(0x00800708u,0) && !trial::supply::ready(0x01000708u,0));
     wireTests();
     supplyTests();
+    reproduceTimeout();
     gpioInputTest();
     linkTests();
     sampleTests();
@@ -859,7 +952,7 @@ static void inputTests() {
     refused(3u<<8,~0u,trial::InterfaceUnreadable,"[x710 input2] 25 ");
     trialSetup();xi=4;x710_io_start();assert(!started);
     for(unsigned mode : {5u,6u}) {
-        for(const char *prior : {"X710M168","X710M169","X710M1610","X710M1611","X710M1612","X710M161"}) {
+        for(const char *prior : {"X710M168","X710M169","X710M1610","X710M1611","X710M1612","X710M1613","X710M161"}) {
             trialSetup();buildTag=prior;xi=mode;x710_io_start();
             assert(!started && !threadCount && !opened && !reads);
         }
@@ -905,7 +998,7 @@ static void inputTests() {
     assert(x710_io_report(statusLine,sizeof statusLine) && strstr(statusLine," touch=3f"));
     puts("PASS double ID then 30/62/A0, FIFO failure stops, C2 interleave, calibration hover, press and release milestones");
     puts("PASS integration: mock GENI chip handshake, scan command, calibration, system shortcut, click, release and exit");
-    puts("PASS X710M1613 gated GENI and clock owner simulation, ID refusal, inherited supply checks, HID failure and cleanup");
+    puts("PASS X710M1614 gated GENI and clock owner simulation, ID refusal, inherited supply checks, HID failure and cleanup");
 }
 
 int main() {

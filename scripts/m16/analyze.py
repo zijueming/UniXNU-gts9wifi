@@ -361,6 +361,22 @@ def power_report(match,code,path,retry,err,suffix,init=None):
     return state
 
 
+def fifo_report(evt):
+    meta,progress=(int(q,16) for q in evt.groups())
+    command=meta>>24
+    error=(meta>>20)&15
+    delay=(meta>>16)&15
+    length=(progress>>16)&4095
+    done=progress&65535
+    count=progress>>28
+    require(command in (0x60,0x61) and 1<=error<=6 and delay<=3 and count<=2 and
+            0<length<=496 and length%16==0 and (command!=0x60 or length==16) and
+            done<=length,'invalid FIFO failure')
+    return dict(command=hex(command), fault=error, delay=('none','SCL','byte','end')[delay],
+                stop_ok=bool(meta&32768), elapsed_ms=meta&32767,
+                requested_bytes=length, completed_bytes=done, clears=count)
+
+
 def touch_report(mask, code, menu_id, route, previous):
     """Decode cumulative milestones, without inferring any desktop response."""
     # First scan, finger, both corners and a press must be observed in order.
@@ -412,7 +428,8 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    with_touch=summary['tag']=='X710M1613'
+    with_fifo=summary['tag']=='X710M1614'
+    with_touch=with_fifo or summary['tag']=='X710M1613'
     with_init=with_touch or summary['tag']=='X710M1612'
     with_power=with_init or summary['tag']=='X710M1611'
     with_lines=with_power or summary['tag']=='X710M1610'
@@ -442,6 +459,8 @@ def analyze(data, menu):
             if reports:
                 line=reports[0]
                 if current:
+                    evt=re.search(r' evt=([0-9a-f]{8})\.([0-9a-f]{8})$',line)
+                    if evt:line=line[:evt.start()]
                     touch=re.search(r' touch=([0-9a-f]{2})$',line)
                     if touch:line=line[:touch.start()]
                     init=re.search(r' init=([0-9a-f]{8}) mid=([0-9a-f]{8})\.([0-9a-f]{8})$',line)
@@ -483,6 +502,10 @@ def analyze(data, menu):
                     if touch:
                         route.update(touch_report(int(touch[1],16),code,summary['menu_id'],route,touch_mask))
                         touch_mask=route['touch_mask']
+                    if evt:
+                        require(with_fifo and touch and touch_mask&1 and path==2 and
+                                summary['menu_id']=='control','unexpected event failure')
+                        route['last_fifo_fault']=fifo_report(evt)
                     if with_retries and summary['menu_id']=='chip':
                         if code==28:
                             require(path in (1,2) and not (err or busy or cleanup),'inconsistent ID success')

@@ -29,12 +29,14 @@ static void noteHid(unsigned flag){__atomic_fetch_or(&hidFlags,flag,__ATOMIC_REL
 static bool identifyOnly;
 // Monotonic facts only. No coordinates, event history or typed data.
 static unsigned touchFlags;
+// Last failed FIFO transaction only. No event bytes, coordinates or key data.
+static uint64_t eventFault;
 static void noteTouch(unsigned bits) {__atomic_fetch_or(&touchFlags,bits,__ATOMIC_RELEASE);}
 static unsigned idRetries;
 static unsigned lineInfo; // first pre-mux, post-mux, settled, last guard, then check code
 static unsigned idNackSlot; // 1..3 for first ID, 4..6 for second, zero if unavailable.
 static unsigned observedProtocol;
-// Only the two explicitly gated M16.13 profiles may request a missing supply.
+// Only the two explicitly gated M16.14 profiles may request a missing supply.
 static unsigned powerData[6]={},rounds,initReport;
 static bool enabled(bool &idOnly);
 static bool initializeSupplies() {
@@ -108,13 +110,20 @@ static unsigned report(char *out,unsigned n) {
         if(added<=0 || unsigned(added)>=left)return 0;
         k+=added;
     }
+    const uint64_t event=__atomic_load_n(&eventFault,__ATOMIC_ACQUIRE);
+    if(event && stage!=Waiting && stage!=NoDisplay && k>0 && unsigned(k)<n) {
+        const unsigned left=n-unsigned(k);
+        const int added=snprintf(out+k,left," evt=%08x.%08x",unsigned(event>>32),unsigned(event));
+        if(added<=0 || unsigned(added)>=left)return 0;
+        k+=added;
+    }
     return k>0 && unsigned(k)<n?unsigned(k):0;
 }
 static bool enabled(bool &idOnly) {
     unsigned val=0;
     char tag[32]={};
     if(!PE_parse_boot_argn("xi",&val,sizeof val) || (val!=5 && val!=6) ||
-       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1613"))return false;
+       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1614"))return false;
     idOnly=val==6;
     const char *exclude[]={"keyboard","touch","touch-hid","bluetooth","wifi","swipe","ti",
                            "offline-hid-input","offline-hid-home","buttons","adsp","audio","dp"};
@@ -276,7 +285,11 @@ struct Session {
         return identifyOnly?Identified:Calibrate;
     }
     bool readEvents(unsigned cmd,uint8_t *out,unsigned n) {
-        return software?exchange(cmd,out,n):ready() && receive(r,eng,bus,uint8_t(cmd),out,n);
+        if(!software)return ready() && receive(r,eng,bus,uint8_t(cmd),out,n);
+        // A late ownership refusal may occur before transfer() initializes.
+        wire.startedAt=millis();wire.stoppedOk=false;wire.completedBytes=0;
+        wire.firstDelay=decltype(wire)::NoDelay;
+        return exchange(cmd,out,n);
     }
     bool running() const {
         auto g=gcc.p;
@@ -418,6 +431,42 @@ struct Session {
         }
         return restored;
     }
+    unsigned resyncs=0;
+    bool discardUntilEmpty=false;
+    uint64_t drainStart=0;
+    Stage onReadError(Sink &sink,x710input::Surface &surface,unsigned command,unsigned length) {
+        if(!software)return ReadFailed;
+        using Wire=decltype(wire);
+        const auto error=wire.fault;
+        const auto delay=wire.firstDelay;
+        const uint64_t elapsed=millis()-wire.startedAt;
+        const unsigned meta=(command<<24)|(unsigned(error)<<20)|(unsigned(delay)<<16)|
+            (wire.stoppedOk?0x8000u:0u)|unsigned(elapsed>32767?32767:elapsed);
+        const unsigned progress=(length<<16)|wire.completedBytes;
+        auto record=[&]() {
+            const uint64_t value=(uint64_t(meta)<<32)|(resyncs<<28)|progress;
+            __atomic_store_n(&eventFault,value,__ATOMIC_RELEASE);
+        };
+        record();
+        if(error!=WireTimeout || resyncs>=2 || !wire.stoppedOk ||
+           (delay!=Wire::ByteDeadline && delay!=Wire::EndDeadline))return WireReadFailure;
+        // A partially consumed FIFO cannot be replayed. Drop the entire
+        // gesture, including any pending calibration corner, before clearing.
+        if(!surface.release(sink))return HidFailed;
+        const auto rotation=surface.rotation;
+        surface=x710input::Surface{};
+        surface.rotation=rotation;
+        IOSleep(5);
+        if(!unclaimed() || !wire.pins.same(0) || !wire.pins.same(1)) {
+            wire.fault=WireOwner;return WireLostOwner;
+        }
+        if(wire.pins.releasedLevels()!=10 || !wire.idle())return WireReadFailure;
+        if(!setupCommand(0x62))return WireReadFailure;
+        ++resyncs;record();
+        discardUntilEmpty=true;
+        drainStart=millis();
+        return Waiting;
+    }
     Stage loop(Sink &sink,x710input::Surface &surface) {
         if(!scan())return software?WireScanFailure:NoScan;
         mark(sink.ctx?Calibrate:NoHid);
@@ -426,21 +475,36 @@ struct Session {
         for(;;) {
             IOSleep(10);
             // Allow enough time for the operator to see the login window.
+            if(discardUntilEmpty && millis()-drainStart>2500)return BadFrame;
             if(!surface.rotation && millis()-start>1800000)return sink.ctx?Stopped:NoHid;
             const auto irq=pads.p[25*0x400+1];
             if(irq==~0u || (pads.p[25*0x400]&0x23c))return BadMux;
             if((irq&1) && ++idle<10)continue;
             idle=0;
             uint8_t data[eventBytes*batchMax]={};
-            if(!readEvents(0x60,data,eventBytes))return software?WireReadFailure:ReadFailed;
+            if(!readEvents(0x60,data,eventBytes)) {
+                const Stage result=onReadError(sink,surface,0x60,eventBytes);
+                if(result!=Waiting)return result;
+                continue;
+            }
             // A queued cancel or second finger wins over the press timer.
             if(!data[0]) {
+                if(discardUntilEmpty) {
+                    // Do not re-arm on contradictory "empty" packets.
+                    for(unsigned j=1;j<eventBytes;++j)if(data[j])return BadFrame;
+                    discardUntilEmpty=false;
+                }
                 if(!surface.tick(sink,millis()))return HidFailed;
                 continue;
             }
             const unsigned n=data[7]&63u;
             if(n>=batchMax)return BadFrame;
-            if(n && !readEvents(0x61,data+eventBytes,n*eventBytes))return software?WireReadFailure:ReadFailed;
+            if(n && !readEvents(0x61,data+eventBytes,n*eventBytes)) {
+                const Stage result=onReadError(sink,surface,0x61,n*eventBytes);
+                if(result!=Waiting)return result;
+                continue;
+            }
+            if(discardUntilEmpty)continue;
             if(!sink.ctx) {
                 // Registration may fail independently. Check for a valid press
                 // without ever trying to use a missing HID device.
@@ -472,6 +536,7 @@ static void worker(void *,wait_result_t) {
     for(unsigned i=0;i<150 && native_legacy_transfer_calls<200;++i)IOSleep(500);
     if(native_legacy_transfer_calls<200){mark(NoDisplay);return;}
     __atomic_store_n(&touchFlags,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&eventFault,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&rounds,0u,__ATOMIC_RELAXED);
     if(!initializeSupplies()){mark(RailInactive);return;}
     Session s;
