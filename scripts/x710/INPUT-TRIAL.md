@@ -1,7 +1,7 @@
-# SM-X710 M16.11 power and I2C identification
+# SM-X710 M16.12 power and I2C identification
 
 The release uses --io-stage <prepared> --paired --board --input-trial --id-first.
-The first entry is the automatic STM ID check (X710M1611, xi=6). The second
+The first entry is the automatic STM ID check (X710M1612, xi=6). The second
 entry retains the M16.6 observer (X710M166, xi=1). Allow the three-second
 countdown to finish. The highlight interval is ten seconds. Neither release
 entry scans for touches or starts HID. The five-entry laboratory menu also
@@ -13,15 +13,34 @@ chip run ends at stage 28, with no cleanup, busy, HID or transfer errors.
 
 ## Power and communication evidence
 
-After 200 display transfers, the worker samples the two touch LDOs twice,
-50 ms apart, using SPMI0 v7 observer reads. L12B also supplies the display.
-No rail is switched, reprogrammed or reset. Each pwr group contains
-L12B.L14B in hex, before/after the delay. Each word packs EN_CTL, STATUS1
-and the raw 16-bit setpoint. These fields cannot measure output voltage.
-The ffffff01 through ffffff0d values are errors or unavailable data. See
-rail_sample in the decoder. A final sample with no enable or status bit
-and no pin enable selection stops at stage 38 before touching the bus.
-Unavailable readings retain the previous guarded ID procedure.
+After 200 display transfers the worker obtains two matching SPMI0 samples.
+Only the CHECK entry can submit active RPMh requests, and only from the exact
+observed off configuration. A ready rail stays untouched. L12B also supplies
+the display. Neither rail is switched off or reset. No sleep or wake vote is
+issued. A failed second step leaves the IO vote in place until platform reset.
+
+The worker resolves ldob12 and ldob14 from the board command DB. It uses
+the shared apps DRV2 TCS2 lock and refuses an occupied TCS. Voltage and
+PMIC5 LDO HPM precede the enable request. L12B uses 1800 mV. After IO
+is verified the worker waits at least 1 ms before requesting 3300 mV
+for L14B. Readback accepts 3300 or either adjacent PLDO selector, 3296
+or 3304 mV. No other setpoint is requested. I2C is blocked unless both
+rails have software enable and STATUS1 bit 7 set on two stable observations.
+The first of these checks follows at least 15 ms of settling. Register
+values cannot measure output voltage.
+
+The pwr field records L12B.L14B before and after initialization. Each
+word packs EN_CTL, STATUS1 and the raw 16-bit setpoint. Values ffffff01
+through ffffff0d indicate errors or no sample. mid records the two rails
+before enabling analog power. The low byte of init is supply::Reason in
+X710Supply.h. Nonzero stops at stage 38 before I2C. Bits 8 and 9 identify
+completed requests for IO and AVDD. The upper half is a driver diagnostic
+and must not be used on its own as evidence of success. On timeout there
+is no cancellation or retry of an outstanding request.
+
+The Samsung SM8550 sources describe the [touch enable order](https://github.com/samsung-sm8550-tab/android_kernel_samsung_sm8550/blob/038b7c0528e25fea9849b56df821649abdea1b23/drivers/input/sec_input/sec_common_fn.c#L1147-L1155),
+[VRM command ordering](https://github.com/samsung-sm8550-tab/android_kernel_samsung_sm8550/blob/038b7c0528e25fea9849b56df821649abdea1b23/drivers/regulator/rpmh-regulator.c#L722-L766)
+and [active TCS control](https://github.com/samsung-sm8550-tab/android_kernel_samsung_sm8550/blob/038b7c0528e25fea9849b56df821649abdea1b23/drivers/soc/qcom/rpmh-rsc.c#L492-L574).
 
 The tries field has one digit per GPIO pair, left to right. Zero is unused.
 Digits 1/2/3 mean write address, ID command or read address NACK on the
@@ -41,9 +60,9 @@ Keep the original boot backup and OrangeFox available.
 
 The Samsung device tree assigns GPIO44 and GPIO45 to the SE4 I2C controller
 at 0xa90000. The touch device at 0x49 uses IRQ GPIO25 and boot-on regulators.
-Regulator names are not proof of live supply voltage. Inherited supplies and
+Regulator names are not proof of live supply voltage. Ready supplies and
 exclusive access to this bus and its clock votes are required. The worker
-does not change any regulator, route any IRQ, reset a chip, flash firmware,
+does not route any IRQ, reset a chip, flash firmware,
 program GPI DMA or write a DMA descriptor. It samples the SE for activity.
 These samples cannot exclude a future concurrent firmware user.
 

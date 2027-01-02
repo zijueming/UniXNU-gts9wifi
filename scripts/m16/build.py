@@ -30,9 +30,9 @@ BAND_TAGS = ('X710M163A', 'X710M163B')
 COMBINED = 'X710M164'
 PAIRED = 'X710M165'
 BOARD = 'X710M166'
-INPUT = 'X710M1611'
-LAB_MENU = '7ad3a92d0c6ed52a9581a9db712ee5994785cf90bbf6b559bf4408dc8afdc5eb'
-ID_FIRST_MENU = '48b8b250817b4923c0b869242f9704154a78dc50f08d788c45fba30338ee0ae1'
+INPUT = 'X710M1612'
+LAB_MENU = '95ed4603e73cc7fa64425a01cabeebd71ac1d08835408856a0d67b37eb10abbb'
+ID_FIRST_MENU = 'ea156fc4fdbe1a216ed30c60ab5f6d86d352a889d6527bcc09f91eb5a959dae7'
 IO_TAGS = ('X710IOP', 'X710IOI', 'X710IOE')
 KERNEL = 'kernel.macho'
 IMAGE = 'Mu-gts9wifi-M16.1-display-boot.img'
@@ -127,8 +127,8 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
             entries[:2] = [('xnu', 'M16.6 - STM and Wi-Fi resource check', BOARD),
                            ('control', 'M16.5 settings - same kernel', PAIRED)]
             if input_trial:
-                entries[1]=('control','M16.11 TEST - finger pointer + accessibility',INPUT)
-                entries.append(('chip','M16.11 CHECK - STM ID only, no clicks',INPUT))
+                entries[1]=('control','M16.12 TEST - finger pointer + accessibility',INPUT)
+                entries.append(('chip','M16.12 CHECK - STM ID only, no clicks',INPUT))
         else:
             entries += [('observe', 'X710 - inspect touch and PCIe (read only)', IO_TAGS[0]),
                         ('identify', 'X710 - read STM ID and inspect PCIe', IO_TAGS[1])]
@@ -165,8 +165,8 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
 
 
 def id_first_menu(raw):
-    """Publish only the M16.11 ID check and unchanged M16.6 observer."""
-    check(sha(raw) == LAB_MENU, 'expected exact M16.11 lab template')
+    """Publish only the M16.12 ID check and unchanged M16.6 observer."""
+    check(sha(raw) == LAB_MENU, 'expected exact M16.12 lab template')
     lab = tomllib.loads(raw.decode('ascii'))
     sep = b'[[entry]]\n'
     header, observer, _, chip, _, _ = raw.split(sep)
@@ -252,7 +252,7 @@ def bands_kernel(stage, payload, io_probe=False, paired=False, board=False, inpu
     if board:
         check(paired and BOARD.encode() in k and b' board2 ' in k,'missing board inventory')
     if input_trial:
-        check(all(x in k for x in (INPUT.encode(),b'[x710 input2]',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut')), 'missing trial input')
+        check(all(x in k for x in (INPUT.encode(),b'[x710 input2]',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b' init=%08x mid=%08x.%08x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut')), 'missing trial input')
     for key, name in [('data_ramdisk', 'scratch-data.img'), ('trust_cache', KERNEL+'.trustcache'),
                       ('gpu_addon', ADDON)]:
         check(sha((payload/name).read_bytes()) == ci[key+'_sha256'], 'review changed CI payload: '+name)
@@ -277,7 +277,7 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
     if io_probe:
         version = 'M16.6' if board else ('M16.5' if paired else 'M16.4')
     if input_trial:
-        version = 'M16.11'
+        version = 'M16.12'
     header, shim, packed, dtb = unpack_boot(boot)
     original = split_chunks(packed)
     dest.mkdir(exist_ok=False, parents=True)
@@ -379,7 +379,7 @@ if __name__ == '__main__':
     parser.add_argument('--touch-id', type=lambda s:int(s,0), help='previously measured STM ID for the optional event test')
     parser.add_argument('--paired', action='store_true', help='M16.5 A/B for aligned 64-bit framebuffer writes')
     parser.add_argument('--board', action='store_true', help='M16.6 read-only SM-X710 resource check')
-    parser.add_argument('--input-trial',action='store_true',help='M16.11 laboratory template with separate input and ID tests')
+    parser.add_argument('--input-trial',action='store_true',help='M16.12 laboratory template with separate input and ID tests')
     parser.add_argument('--id-first',action='store_true',help='publish only the default STM ID check and M16.6 observer')
     options = parser.parse_args()
     build(options.source, options.tiano, options.dest, options.timing_test,

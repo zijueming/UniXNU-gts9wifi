@@ -51,7 +51,7 @@ def verify(dest, source, loader, codec, bands=None):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    trial = info['version'] == 'M16.11'
+    trial = info['version'] == 'M16.12'
     id_first = trial and info['input_trial'] == 'id-only'
     board = trial or info['version'] == 'M16.6'
     paired = board or info['version'] == 'M16.5'
@@ -98,14 +98,14 @@ def verify(dest, source, loader, codec, bands=None):
                 if trial:
                     assert info['input_trial'] in ('id-only','opt-in') and not info['pointer_tested'] and not info['keyboard_tested']
                     assert info['menu_sha256'] == (b.ID_FIRST_MENU if id_first else b.LAB_MENU)
-                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
+                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b' init=%08x mid=%08x.%08x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
             assert info['default_args'] == new['entry'][0]['args']
     ids = ['chip','xnu'] if id_first else ['xnu','control',*extra,'reset','shutdown']
     assert [e['id'] for e in new['entry']] == ids
     for entry in new['entry'][2+len(extra):]:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.11')
+    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.12')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
     if bands:

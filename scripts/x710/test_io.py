@@ -37,7 +37,7 @@ def exercise(out,tmp):
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'GeniI2c.c','-o','geni-arm.o')
     run('clang','-std=c11',*flags,*arch,'-c',PKG/'QcomRpmh.c','-o','rpmh-arm.o')
     obj=(tmp/'probe.o').read_bytes()
-    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board2 ',b'X710M1611',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x'))
+    assert all(x in obj for x in (b'_x710_io_start',b'_x710_io_report',b'[x710 io2]',b'X710IOI',b'X710IOP',b'X710IOE',b'X710M165',b' gates1 ',b'X710M166',b' board2 ',b'X710M1612',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b' init=%08x mid=%08x.%08x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x'))
     assert b'__mod_init_func' not in obj
     print('PASS arm64e Mach-O with mock XNU declarations, real GENI C object')
     print(run('llvm-size','probe.o','geni-arm.o','rpmh-arm.o').strip())
@@ -62,6 +62,58 @@ def exercise(out,tmp):
     (out/'board-simulated.txt').write_text(samples.pop(0)+'\n')
     (out/'simulated.txt').write_text('\n'.join(samples)+'\n')
     return samples[1:],samples[0]
+
+
+def supply_tests(menu):
+    chip=menu['entry'][0]
+    assert chip['id']=='chip' and menu['boot']==dict(default='chip',timeout=3,rotate=10)
+    def read(line):
+        return analyze.analyze(capture(chip,line),menu)['input_trial']
+    def base(code,path=0,err=0):
+        return f'[x710 input2] {code} path={path} err={err} proto=0 hid=0 busy=0 cleanup=0'
+    before='00030708.00030c80'
+    after='80830708.80830ce4'
+    mid='80830708.00030c80'
+    unobserved='ffffff0d.ffffff0d'
+    def record(line,tries='000',final=after,init='abcd0300',middle=mid):
+        return f'{line} pwr={before}/{final} tries={tries} init={init} mid={middle}'
+    idle=' lines=5aaa check=0 fail=0'
+    clean=record(base(28,2)+idle,'700')
+    r=read(clean)
+    assert r['last']=='identified' and r['init_raw']==0xabcd0300 and r['init_diag_raw']==0xabcd
+    assert r['init_error']==0 and r['init_mask']==3 and r['gpio_pairs']==['matched-pair']
+    assert r['ldo_before']['l14b']['setpoint_raw']==3200
+    assert r['ldo_mid']['l12b']['setpoint_raw']==1800 and r['ldo_mid']['l14b']['no_enable_bits']
+    assert r['ldo_final']['l14b']['setpoint_raw']==3300 and 'ldo_after_50ms' not in r
+    assert read(base(1))['last']=='waiting' and read(base(2))['last']=='no-display'
+    for m in range(4):
+        item=read(record(base(28,1),init=f'0000{m:02x}00'))
+        assert item['init_mask']==m and item['last']=='identified' and not item['gpio_pairs']
+    nack=record(base(32,2,4)+' idtry=1 nack=1 retries=2'+idle,'321')
+    assert read(nack)['gpio_pairs']==['first-read-address','first-command','first-write-address']
+    for reason in range(1,21):
+        refused=record(base(38),init=f'ffff00{reason:02x}',middle=unobserved,final='ffffff07.ffffff08')
+        r=read(refused)
+        assert r['last']=='rail-inactive' and r['init_error']==reason and not r['gpio_pairs']
+        assert r['ldo_mid']['l12b']['reason']=='not-sampled' and r['ldo_final']['l14b']['reason']=='bus-error'
+    for invalid in ['00830708','80030708','80830707','ffffff07','ffffff0d']:
+        require_error(lambda:read(record(base(28,1),middle=invalid+'.00030c80')))
+        require_error(lambda:read(record(base(28,1),final=invalid+'.80830ce4')))
+    for mv in (3296,3304):
+        assert read(record(base(28,1),final='80830708.8083'+format(mv,'04x')))['init_error']==0
+    for invalid in ['00830ce4','80030ce4','80830c80','80830ce9','ffffff0d']:
+        require_error(lambda:read(record(base(28,1),final='80830708.'+invalid)))
+    for bad in [clean.split(' init=')[0],clean.split(' mid=')[0],clean[:-1],clean+' init=00000000 mid='+mid,
+                clean.replace('abcd0300','abcd0301'),clean.replace('abcd0300','abcd0400'),
+                clean.replace('abcd0300','abcd00ff'),clean.replace('abcd0300','abcd000'),
+                clean.replace('abcd0300','FFFF0300'),record(base(1)),record(base(2)),
+                record(base(38)),record(base(38),init='00000315'),refused.replace('path=0','path=1'),
+                refused.replace('busy=0','busy=1'),refused.replace('err=0','err=1'),
+                refused.replace('cleanup=0','cleanup=1'),refused.replace('hid=0','hid=1'),
+                refused.replace('tries=000','tries=100'),nack.replace('tries=321','tries=322')]:
+        require_error(lambda:read(bad))
+    print('PASS M16.12 supply telemetry, 20 refusal codes, 1800/3300 mV and PLDO rounding, ID and no-bus guards')
+    return clean
 
 
 def menus(old,rows,observed,out):
@@ -191,7 +243,7 @@ def menus(old,rows,observed,out):
     trial=tomllib.loads(inp.decode())
     assert trial['entry'][0]==current and trial['entry'][3:]==layout['entry'][2:]
     active=trial['entry'][1]
-    assert active['args']==current['args'].replace('X710M166','X710M1611').replace('xi=1','xi=5')
+    assert active['args']==current['args'].replace('X710M166','X710M1612').replace('xi=1','xi=5')
     chip=trial['entry'][2]
     assert chip['id']=='chip' and chip['args']==active['args'].replace('xi=5','xi=6')
     assert len(active['args'].encode())==len(chip['args'].encode())==996 and trial['boot']['default']=='xnu'
@@ -199,7 +251,7 @@ def menus(old,rows,observed,out):
     verify.service_test(service,[current['args'],active['args'],baseline5['args']],True)
     # Exercise the previous retry format on its own menu, including its strict suffix rules.
     def as9(e):
-        return dict(e,args=e['args'].replace('X710M1611','X710M169'))
+        return dict(e,args=e['args'].replace('X710M1612','X710M169'))
     v9=dict(trial,entry=[current,as9(active),as9(chip),*trial['entry'][3:]])
     def current_report(line,item=active):
         return analyze.analyze(capture(as9(item),line),v9)['input_trial']
@@ -213,7 +265,7 @@ def menus(old,rows,observed,out):
     for code,name in [(29,'wire-engine-busy'),(31,'wire-lines-low'),(32,'wire-id-failure'),(35,'wire-read-failure'),(37,'event-received')]:
         assert current_report(wire.replace('17 path',str(code)+' path').replace('hid=31','hid=0'))['last']==name
     nack='[x710 input2] 32 path=2 err=4 proto=0 hid=0 busy=0 cleanup=0'
-    old_chip=dict(chip,args=chip['args'].replace('X710M1611','X710M168'))
+    old_chip=dict(chip,args=chip['args'].replace('X710M1612','X710M168'))
     v8=dict(trial,entry=[current,old_chip,*trial['entry'][3:]])
     def v8_report(line):
         return analyze.analyze(capture(old_chip,line),v8)['input_trial']
@@ -246,7 +298,7 @@ def menus(old,rows,observed,out):
     print('PASS bounded GPIO retry counts on both entries and strict ID-only evidence')
     print('PASS all six GPIO ID NACK locations, invalid suffixes, old logs and menu gates')
     # Keep decoding the unmodified M16.10 records with their own arguments.
-    def as10(e):return dict(e,args=e['args'].replace('X710M1611','X710M1610'))
+    def as10(e):return dict(e,args=e['args'].replace('X710M1612','X710M1610'))
     v10=dict(trial,entry=[current,as10(active),as10(chip),*trial['entry'][3:]])
     def sample_report(line,item=chip):
         return analyze.analyze(capture(as10(item),line),v10)['input_trial']
@@ -294,7 +346,7 @@ def menus(old,rows,observed,out):
                 sample_line(31,1,'aaaa check=3 fail=6').replace(' lines=', ' retries=2 lines=')):
         require_error(lambda:sample_report(bad))
     print('PASS M16.10 per-line evidence, passive recovery, six guard codes and strict refusals')
-    prior=dict(active,args=active['args'].replace('X710M1611','X710M167').replace('xi=5','xi=4'))
+    prior=dict(active,args=active['args'].replace('X710M1612','X710M167').replace('xi=5','xi=4'))
     legacy=dict(trial,entry=[current,prior,*trial['entry'][3:]])
     def trial_report(line):
         return analyze.analyze(capture(prior,line),legacy)['input_trial']
@@ -319,9 +371,14 @@ def menus(old,rows,observed,out):
     (out/'id-first.toml').write_bytes(slim)
     m=tomllib.loads(slim.decode())
     assert m['entry']==[chip,current] and m['boot']==dict(default='chip',timeout=3,rotate=10)
-    def check11(text):return analyze.analyze(capture(chip,text),m)['input_trial']
+    fresh=supply_tests(m)
+    # Replay M16.11 using that release's chip arguments, with no M16.12 extension.
+    previous=tomllib.loads(slim.replace(b'M16.12',b'M16.11').replace(b'X710M1612',b'X710M1611').decode())
+    def check11(text):return analyze.analyze(capture(previous['entry'][0],text),previous)['input_trial']
+    require_error(lambda:check11(fresh))
     extra=' pwr=80800708.80800ce4/80800708.80800ce4 tries='
     clean=success+ok+extra+'700'
+    require_error(lambda:analyze.analyze(capture(chip,clean),m))
     r=check11(clean)
     assert r['last']=='identified' and r['gpio_pairs']==['matched-pair']
     assert r['ldo_before']['l12b']['setpoint_raw']==1800 and r['ldo_after_50ms']['l14b']['setpoint_raw']==3300

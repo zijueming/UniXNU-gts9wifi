@@ -318,13 +318,32 @@ def rail_sample(token):
                 status_bit7=bool(st&128),setpoint_raw=value,no_enable_bits=not bool((en&143) or (st&128)))
 
 
-def power_report(match,code,path,retry,err,suffix):
+def power_report(match,code,path,retry,err,suffix,init=None):
     values=match.groups()
     rails=[rail_sample(v) for v in values[:4]]
-    off=any(r.get('no_enable_bits',False) for r in rails[2:])
-    require(off==(code==38),'inconsistent rail guard')
-    if off:require(path==0 and not err,'rail stop after bus activation')
     seq=values[4]
+    state=dict(ldo_before=dict(l12b=rails[0],l14b=rails[1]))
+    if init is None:  # M16.11 sampled twice, 50 ms apart, without requesting either rail.
+        off=any(r.get('no_enable_bits',False) for r in rails[2:])
+        require(off==(code==38),'inconsistent rail guard')
+        if off:require(path==0 and not err,'rail stop after bus activation')
+        state['ldo_after_50ms']=dict(l12b=rails[2],l14b=rails[3])
+    else:
+        word=int(init[1],16)
+        reason,mask=word&255,(word>>8)&255
+        require(reason<=20 and mask<=3,'invalid supply result or request mask')
+        require(bool(reason)==(code==38),'inconsistent supply initialization result')
+        mid=[rail_sample(v) for v in init.groups()[1:]]
+        state.update(init_raw=word,init_error=reason,init_mask=mask,init_diag_raw=word>>16,
+                     ldo_mid=dict(l12b=mid[0],l14b=mid[1]),ldo_final=dict(l12b=rails[2],l14b=rails[3]))
+        if reason:
+            require(not (path or retry or err) and seq=='000','I2C activity after supply refusal')
+        else:
+            def ready(sample,allowed):
+                return (sample['valid'] and sample['sw_enable'] and sample['status_bit7']
+                        and sample['setpoint_raw'] in allowed)
+            require(ready(mid[0],(1800,)) and ready(rails[2],(1800,)) and ready(rails[3],(3296,3300,3304)),
+                    'unconfirmed supply state before I2C')
     require(re.fullmatch(r'[1-6]{0,2}[0-9]0*',seq) and len(seq)==3,'bad ID history')
     used=seq.rstrip('0')
     require(len(used)<=retry+1 and (not retry or len(used)>=retry),'unexpected number of pairs')
@@ -338,8 +357,8 @@ def power_report(match,code,path,retry,err,suffix):
     if code==31:require(len(used)==retry or len(used)==retry+1 and used[-1] in '123456','bad line guard history')
     names=('not-started','first-write-address','first-command','first-read-address',
            'second-write-address','second-command','second-read-address','matched-pair','wrong-signature','bus-error')
-    return dict(ldo_before=dict(l12b=rails[0],l14b=rails[1]),ldo_after_50ms=dict(l12b=rails[2],l14b=rails[3]),
-                gpio_pairs=[names[int(i)] for i in used])
+    state['gpio_pairs']=[names[int(i)] for i in used]
+    return state
 
 
 def analyze(data, menu):
@@ -373,7 +392,8 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    with_power=summary['tag']=='X710M1611'
+    with_init=summary['tag']=='X710M1612'
+    with_power=with_init or summary['tag']=='X710M1611'
     with_lines=with_power or summary['tag']=='X710M1610'
     with_retries=with_lines or summary['tag']=='X710M169'
     current=with_retries or summary['tag']=='X710M168'
@@ -400,6 +420,8 @@ def analyze(data, menu):
             if reports:
                 line=reports[0]
                 if current:
+                    init=re.search(r' init=([0-9a-f]{8}) mid=([0-9a-f]{8})\.([0-9a-f]{8})$',line)
+                    if init:line=line[:init.start()]
                     power=re.search(r' pwr=([0-9a-f]{8})\.([0-9a-f]{8})/([0-9a-f]{8})\.([0-9a-f]{8}) tries=([0-9]{3})$',line)
                     if power:line=line[:power.start()]
                     levels=re.search(r' lines=([05679abdef]{4}) check=([0-5]) fail=([05679abdef])$',line)
@@ -429,7 +451,10 @@ def analyze(data, menu):
                     if levels:
                         route.update(line_report(levels,code,err,route.get('id_retries',0)))
                     require(bool(power)==(with_power and code not in (1,2)),'missing or unexpected rail data')
-                    if power:route.update(power_report(power,code,path,route.get('id_retries',0),err,suffix))
+                    require(bool(init)==(with_init and code not in (1,2)),'missing or unexpected supply result')
+                    if init and code==38:
+                        require(not (busy or cleanup or flags),'supply refusal with input or cleanup activity')
+                    if power:route.update(power_report(power,code,path,route.get('id_retries',0),err,suffix,init))
                     if with_retries and summary['menu_id']=='chip':
                         if code==28:
                             require(path in (1,2) and not (err or busy or cleanup),'inconsistent ID success')
@@ -464,7 +489,7 @@ def analyze(data, menu):
         require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1',want}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168','X710M169','X710M1610','X710M1611')
+        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168','X710M169','X710M1610','X710M1611','X710M1612')
         prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
         if paired:

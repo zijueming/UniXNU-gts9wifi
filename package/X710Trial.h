@@ -5,7 +5,7 @@
 #include "X710Surface.h"
 #include "TouchBoard.h"
 #include "X710Wire.h"
-#include "X710Power.h"
+#include "X710Supply.h"
 #ifdef X710_HOST
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *,uint32_t,uint32_t);
 #else
@@ -31,23 +31,19 @@ static unsigned idRetries;
 static unsigned lineInfo; // first pre-mux, post-mux, settled, last guard, then check code
 static unsigned idNackSlot; // 1..3 for first ID, 4..6 for second, zero if unavailable.
 static unsigned observedProtocol;
-// Two SPMI snapshots after display readiness, before pin acquisition.
-static unsigned powerData[4]={0xffffff0d,0xffffff0d,0xffffff0d,0xffffff0d},rounds;
-static bool noEnable(unsigned reading) {
-    // Neither software enable, pin control, nor STATUS1 bit 7. A failed
-    // observer read is never a zero sample or evidence of a powered rail.
-    return (reading&0x8f800000u)==0;
-}
-static bool observePower() {
-    unsigned a[2]={},b[2]={};
-    readPower<Window>(a);
-    IOSleep(50);
-    readPower<Window>(b);
+// Only the CHECK profile may request a missing supply.
+static unsigned powerData[6]={},rounds,initReport;
+static bool initializeSupplies() {
+    supply::Trace t;
+    const auto reason=supply::provision<Window>(t,identifyOnly);
+    if(reason!=supply::Good)readPower<Window>(t.after);
     for(unsigned i=0;i<2;++i) {
-        __atomic_store_n(&powerData[i],a[i],__ATOMIC_RELAXED);
-        __atomic_store_n(&powerData[2+i],b[i],__ATOMIC_RELAXED);
+        __atomic_store_n(&powerData[i],t.before[i],__ATOMIC_RELAXED);
+        __atomic_store_n(&powerData[2+i],t.after[i],__ATOMIC_RELAXED);
+        __atomic_store_n(&powerData[4+i],t.mid[i],__ATOMIC_RELAXED);
     }
-    return !noEnable(b[0]) && !noEnable(b[1]);
+    __atomic_store_n(&initReport,(t.diag<<16)|(t.done<<8)|unsigned(reason),__ATOMIC_RELAXED);
+    return reason==supply::Good;
 }
 static unsigned state;
 static void mark(Stage s) {__atomic_store_n(&state,unsigned(s),__ATOMIC_RELEASE);}
@@ -92,13 +88,22 @@ static unsigned report(char *out,unsigned n) {
         if(added<=0 || unsigned(added)>=left)return 0;
         k+=added;
     }
+    if(stage!=Waiting && stage!=NoDisplay && k>0 && unsigned(k)<n) {
+        const unsigned left=n-unsigned(k);
+        const int added=snprintf(out+k,left," init=%08x mid=%08x.%08x",
+            __atomic_load_n(&initReport,__ATOMIC_RELAXED),
+            __atomic_load_n(&powerData[4],__ATOMIC_RELAXED),
+            __atomic_load_n(&powerData[5],__ATOMIC_RELAXED));
+        if(added<=0 || unsigned(added)>=left)return 0;
+        k+=added;
+    }
     return k>0 && unsigned(k)<n?unsigned(k):0;
 }
 static bool enabled(bool &idOnly) {
     unsigned val=0;
     char tag[32]={};
     if(!PE_parse_boot_argn("xi",&val,sizeof val) || (val!=5 && val!=6) ||
-       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1611"))return false;
+       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1612"))return false;
     idOnly=val==6;
     const char *exclude[]={"keyboard","touch","touch-hid","bluetooth","wifi","swipe","ti",
                            "offline-hid-input","offline-hid-home","buttons","adsp","audio","dp"};
@@ -276,8 +281,8 @@ struct Session {
         }
         return true;
     }
-    // No power, voltage, IRQ routing, reset or firmware programming. Only use
-    // this board's boot-on supplies and firmware-provided GENI I2C timing.
+    // Supplies already verified. No IRQ routing, reset or firmware programming.
+    // Use the firmware-provided GENI timing.
     Stage open() {
         if(!gcc.open(TB_GCC_BASE,0x70000) || !pads.open(0xf100000,0x64000))return NoMap;
         Board b={};inventory(b);
@@ -416,7 +421,7 @@ static void worker(void *,wait_result_t) {
     for(unsigned i=0;i<150 && native_legacy_transfer_calls<200;++i)IOSleep(500);
     if(native_legacy_transfer_calls<200){mark(NoDisplay);return;}
     __atomic_store_n(&rounds,0u,__ATOMIC_RELAXED);
-    if(!observePower()){mark(RailInactive);return;}
+    if(!initializeSupplies()){mark(RailInactive);return;}
     Session s;
     Stage result=s.open();
     if(s.software)__atomic_store_n(&lineInfo,s.samples,__ATOMIC_RELAXED);
