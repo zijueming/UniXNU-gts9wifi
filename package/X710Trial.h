@@ -28,7 +28,7 @@ static unsigned wirePath,wireError,hidFlags,busyMask,cleanupError;
 static void noteHid(unsigned flag){__atomic_fetch_or(&hidFlags,flag,__ATOMIC_RELEASE);}
 static bool identifyOnly;
 // Monotonic facts only. No coordinates, event history or typed data.
-static unsigned touchFlags;
+static unsigned touchFlags,calFlags;
 // Last failed FIFO transaction only. No event bytes, coordinates or key data.
 static uint64_t eventFault;
 static void noteTouch(unsigned bits) {__atomic_fetch_or(&touchFlags,bits,__ATOMIC_RELEASE);}
@@ -36,7 +36,7 @@ static unsigned idRetries;
 static unsigned lineInfo; // first pre-mux, post-mux, settled, last guard, then check code
 static unsigned idNackSlot; // 1..3 for first ID, 4..6 for second, zero if unavailable.
 static unsigned observedProtocol;
-// Only the two explicitly gated M16.14 profiles may request a missing supply.
+// Only the two explicitly gated M16.15 profiles may request a missing supply.
 static unsigned powerData[6]={},rounds,initReport;
 static bool enabled(bool &idOnly);
 static bool initializeSupplies() {
@@ -110,6 +110,13 @@ static unsigned report(char *out,unsigned n) {
         if(added<=0 || unsigned(added)>=left)return 0;
         k+=added;
     }
+    const unsigned cal=__atomic_load_n(&calFlags,__ATOMIC_ACQUIRE);
+    if(cal && stage!=Waiting && stage!=NoDisplay && k>0 && unsigned(k)<n) {
+        const unsigned left=n-unsigned(k);
+        const int added=snprintf(out+k,left," cal=%02x",cal);
+        if(added<=0 || unsigned(added)>=left)return 0;
+        k+=added;
+    }
     const uint64_t event=__atomic_load_n(&eventFault,__ATOMIC_ACQUIRE);
     if(event && stage!=Waiting && stage!=NoDisplay && k>0 && unsigned(k)<n) {
         const unsigned left=n-unsigned(k);
@@ -123,7 +130,7 @@ static bool enabled(bool &idOnly) {
     unsigned val=0;
     char tag[32]={};
     if(!PE_parse_boot_argn("xi",&val,sizeof val) || (val!=5 && val!=6) ||
-       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1614"))return false;
+       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1615"))return false;
     idOnly=val==6;
     const char *exclude[]={"keyboard","touch","touch-hid","bluetooth","wifi","swipe","ti",
                            "offline-hid-input","offline-hid-home","buttons","adsp","audio","dp"};
@@ -482,6 +489,7 @@ struct Session {
             if((irq&1) && ++idle<10)continue;
             idle=0;
             uint8_t data[eventBytes*batchMax]={};
+            const uint64_t batchStart=millis();
             if(!readEvents(0x60,data,eventBytes)) {
                 const Stage result=onReadError(sink,surface,0x60,eventBytes);
                 if(result!=Waiting)return result;
@@ -495,6 +503,7 @@ struct Session {
                     discardUntilEmpty=false;
                 }
                 if(!surface.tick(sink,millis()))return HidFailed;
+                if(surface.refusals)__atomic_fetch_or(&calFlags,surface.refusals,__ATOMIC_RELEASE);
                 continue;
             }
             const unsigned n=data[7]&63u;
@@ -519,7 +528,8 @@ struct Session {
                 continue;
             }
             const bool calibrated=surface.rotation!=0;
-            if(!surface.batch(sink,data,(1+n)*eventBytes,millis()))return surface.invalidFrame?BadFrame:HidFailed;
+            if(!surface.batch(sink,data,(1+n)*eventBytes,millis(),batchStart))return surface.invalidFrame?BadFrame:HidFailed;
+            if(!calibrated && surface.refusals)__atomic_fetch_or(&calFlags,surface.refusals,__ATOMIC_RELEASE);
             if(surface.seenFinger)noteTouch(2);
             if(surface.pending)noteTouch(4);
             if(surface.seenFinger && !surface.rotation)mark(EventReceived);
@@ -536,6 +546,7 @@ static void worker(void *,wait_result_t) {
     for(unsigned i=0;i<150 && native_legacy_transfer_calls<200;++i)IOSleep(500);
     if(native_legacy_transfer_calls<200){mark(NoDisplay);return;}
     __atomic_store_n(&touchFlags,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&calFlags,0u,__ATOMIC_RELAXED);
     __atomic_store_n(&eventFault,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&rounds,0u,__ATOMIC_RELAXED);
     if(!initializeSupplies()){mark(RailInactive);return;}

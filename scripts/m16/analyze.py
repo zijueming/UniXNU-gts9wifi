@@ -428,7 +428,8 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    with_fifo=summary['tag']=='X710M1614'
+    with_cal=summary['tag']=='X710M1615'
+    with_fifo=with_cal or summary['tag']=='X710M1614'
     with_touch=with_fifo or summary['tag']=='X710M1613'
     with_init=with_touch or summary['tag']=='X710M1612'
     with_power=with_init or summary['tag']=='X710M1611'
@@ -451,7 +452,7 @@ def analyze(data, menu):
         if with_power:names+=('rail-inactive',)
         observed_protocol=None
         chip_result=None
-        touch_mask=0
+        touch_mask=cal_mask=0
         stages=[]
         for row in rows:
             reports=[s for s in row.splitlines() if s.startswith('[x710 ')]
@@ -461,6 +462,8 @@ def analyze(data, menu):
                 if current:
                     evt=re.search(r' evt=([0-9a-f]{8})\.([0-9a-f]{8})$',line)
                     if evt:line=line[:evt.start()]
+                    cal=re.search(r' cal=([0-9a-f]{2})$',line)
+                    if cal:line=line[:cal.start()]
                     touch=re.search(r' touch=([0-9a-f]{2})$',line)
                     if touch:line=line[:touch.start()]
                     init=re.search(r' init=([0-9a-f]{8}) mid=([0-9a-f]{8})\.([0-9a-f]{8})$',line)
@@ -502,6 +505,18 @@ def analyze(data, menu):
                     if touch:
                         route.update(touch_report(int(touch[1],16),code,summary['menu_id'],route,touch_mask))
                         touch_mask=route['touch_mask']
+                    if cal:
+                        bits=int(cal[1],16)
+                        require(with_cal and touch and touch_mask&1 and bits and
+                                summary['menu_id']=='control' and (bits&cal_mask)==cal_mask,
+                                'unexpected or regressing calibration diagnostics')
+                        cal_mask=bits
+                        labels=('mixed','unexpected-c2','overlap','movement','too-short',
+                                'too-long-or-expired','outside-corner','same-corner')
+                        route.update(calibration_mask=bits,
+                                     calibration_flags=[t for i,t in enumerate(labels) if bits&(1<<i)])
+                    elif reports:
+                        require(not cal_mask,'lost calibration diagnostics')
                     if evt:
                         require(with_fifo and touch and touch_mask&1 and path==2 and
                                 summary['menu_id']=='control','unexpected event failure')

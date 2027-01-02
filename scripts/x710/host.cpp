@@ -447,7 +447,7 @@ extern "C" bool x710_pointer_emit(void *c,const uint8_t *b,unsigned n) {
 }
 extern "C" void x710_pointer_close(void *c){assert(c==&opened || c==&hidReports);++closed;}
 static void trialSetup() {
-    boardSetup();powerSetup(false);buildTag="X710M1614";xi=5;ti=0;
+    boardSetup();powerSetup(false);buildTag="X710M1615";xi=5;ti=0;
     trial::wirePath=trial::wireError=trial::hidFlags=trial::busyMask=trial::cleanupError=0;
     opened=closed=hidReports=setupCount=failSetup=centerReports=0;
     periodicC2=false;trial::touchFlags=0;
@@ -482,6 +482,21 @@ struct Slave {
         if(staleReads)return staleReads%16==0?0x40:0;
         if(emptyReads)return scenario==10 && emptyReads==9?1:0;
         unsigned row=(reads-10)/16+1,j=(reads-10)%16;
+        if(scenario==16 && row==2 && j==2)return 1;
+        if(scenario==15) {
+            // Two long continuations during the first and second corner holds.
+            // Populate the full batches with down-state coordinate updates.
+            if(row>=2 && row<=15) {
+                const uint8_t move[]={0x80,0,159,15};
+                return j<4?move[j]:j==7?uint8_t(15-row):0;
+            }
+            if(row>=25 && row<=39) {
+                const uint8_t move[]={0x80,99,0,240};
+                return j<4?move[j]:j==7?uint8_t(39-row):0;
+            }
+            if(row>39)row-=27;
+            else if(row>15)row-=13;
+        }
         assert(row<=26);
         if((scenario==2 || scenario==4 || (scenario==6 && !injected)) && row==2 && j==7)return 1;
         // Two 0.8 s corner holds, one drag, one tap, then malformed input
@@ -520,6 +535,8 @@ struct Slave {
                     if((scenario>=5 && scenario<=8) || scenario==10 || scenario==11){++injected;clockTicks+=72000;}
                 }
             }
+            if(scenario==15 && rx && !bit && n>=3 && sent[n-2]==0x61)
+                clockTicks+=reads<10+15*16?595u:447u;
             if(rises==lateAt)clockTicks+=1000000;
             if(bit<8) {
                 if(rx)slaveLow=!(nextByte()&(128u>>bit));
@@ -654,6 +671,42 @@ static void reproduceTimeout() {
     }
     injected=clears=emptyReads=staleReads=stretchSamples=0;
     scenario=0;
+}
+static void testLongGestures() {
+#ifndef CHECK_BASELINE
+    scenario=15;
+    buttonDowns=buttonUps=0;buttonHeld=false;
+    trialSetup();powerSetup(true);xi=5;se[GENI_IF_DISABLE/4]=1;pins[25*0x400+1]=1;
+    linkModel={};linkModel.s.touchMode=true;
+    padStep=modelDelay;padWait=touchWait;
+    // Same terminating malformed sentinel as gpioInputTest().
+    trialRun(trial::BadFrame);
+    padStep=nullptr;padWait=nullptr;
+    auto &s=linkModel.s;
+    unsigned continuations=0;
+    for(unsigned j=16;j<s.n;j+=3)if(s.sent[j+1]==0x61)++continuations;
+    assert(continuations==2 && !clears && s.stops==33 && s.reads==858);
+    assert(trial::touchFlags==127 && trial::hidFlags==15 && centerReports==1);
+    assert(!trial::eventFault && !trial::wireError && !trial::cleanupError && opened==closed);
+    assert(!buttonHeld && buttonDowns==2 && buttonUps==2);
+    scenario=0;
+    puts("PASS cold GPIO, 208/224-byte motion batches, two holds, hover, drag, tap, paired releases, no FIFO clear");
+    scenario=16;
+    buttonDowns=buttonUps=0;buttonHeld=false;
+    trialSetup();powerSetup(true);xi=5;se[GENI_IF_DISABLE/4]=1;pins[25*0x400+1]=1;
+    linkModel={};linkModel.s.touchMode=true;
+    padStep=modelDelay;padWait=touchWait;
+    trialRun(trial::BadFrame);
+    padStep=nullptr;padWait=nullptr;
+    assert(!buttonDowns && !buttonUps && !hidReports && (trial::calFlags&2));
+    char rec[256]={};
+    assert(x710_io_report(rec,sizeof rec) && strstr(rec," cal="));
+    trial::eventFault=0x6122807b20e000dfull;trial::calFlags=255;
+    assert(x710_io_report(rec,sizeof rec) && strstr(rec," cal=ff evt=6122807b.20e000df"));
+    assert(!x710_io_report(rec,strlen(rec)));
+    scenario=0;
+    puts("PASS GPIO C2 refusal, no false reports, combined calibration and event diagnostics");
+#endif
 }
 static void gpioInputTest() {
     trialSetup();powerSetup(true);xi=5;se[GENI_IF_DISABLE/4]=1;pins[25*0x400+1]=1;
@@ -825,7 +878,104 @@ static void sampleTests() {
     puts("PASS GPIO pull distinct from native QUP, passive low recovery, per-line samples, stuck SCL, invalid reads, retry guard");
 }
 
+
+// Synthetic timings derived from two snapshots, without capturing any event payload.
+struct PacedSlave: Slave {
+    unsigned period=0,pauseAt=0,pauseUs=0,lateAck=0;
+    bool drive(unsigned i,bool pull) {
+        if(i && !pull && low[1] && rx && !bit) {
+            const unsigned goal=period*(reads+1);
+            if(clockTicks<goal)clockTicks=goal;
+            if(pauseAt==reads+1)clockTicks+=pauseUs;
+        }
+        if(i && !pull && low[1] && rx && bit==8 && lateAck==reads+1)clockTicks+=55000;
+        return Slave::drive(i,pull);
+    }
+};
+static void progressTests() {
+    using namespace trial;
+    const unsigned traces[][3]={{208,169,118},{224,223,123}};
+    for(auto &q:traces) {
+        TouchWire<PacedSlave> bus;
+        auto &s=bus.pins;
+        bus.owner=&s;bus.check=[](void *){return true;};
+        uint8_t buf[496]={};
+        clockTicks=0;
+        s.period=(q[2]*1000u+q[1])/(q[1]+1);
+        const bool done=bus.transfer(0x61,buf,q[0]);
+#ifdef CHECK_BASELINE
+        assert(!done && bus.fault==WireTimeout && bus.firstDelay==decltype(bus)::ByteDeadline);
+        assert(bus.completedBytes==q[1] && clockTicks/1000==q[2]);
+#else
+        assert(done && bus.fault==WireOk && bus.completedBytes==q[0]);
+        assert(clockTicks/1000>=q[2]);
+        for(unsigned i=0;i<q[0];++i)assert(buf[i]==s.response[i%5]);
+#endif
+        assert(bus.stoppedOk && s.stops==1 && !s.low[0] && !s.low[1]);
+        printf("PASS synthetic 0x61 bytes %u/%u, %u ms, STOP confirmed\n",bus.completedBytes,q[0],clockTicks/1000);
+    }
+    for(unsigned rot:{1u,2u}) {
+        using namespace x710input;
+        Surface t={};MockSink o;
+        const Finger a={0,2559,true},b={1599,0,true};
+        const Finger first=rot==1?a:b,second=rot==1?b:a;
+        assert(t.event(o,0,1,first,1000) && t.event(o,0,3,first,2000));
+        assert(t.event(o,0,1,second,2700));
+        uint8_t tail[48]={0xc0};
+        tail[7]=2;tail[16]=0x40;tail[17]=50;tail[18]=80;tail[23]=1;tail[32]=0xc0;
+        assert(t.batch(o,tail,48,3800) && t.rotation==rot && !t.count && !t.down);
+#ifdef CHECK_BASELINE
+        assert(o.down==1 && o.up==2);
+#else
+        assert(!o.down && !o.up && !o.shortcuts);
+        uint8_t move[16]={0x80,50,80};
+        assert(t.batch(o,move,16,3900) && t.batch(o,tail+32,16,3950));
+        assert(!o.down && !o.up && !o.shortcuts);
+        assert(t.batch(o,tail+16,32,4100) && o.down==1 && o.up==2 && !t.down);
+#endif
+    }
+#ifdef CHECK_BASELINE
+    puts("PASS reproduced unintended tap following calibration in same batch in both orientations");
+#else
+    puts("PASS same batch after calibration suppressed in both orientations, new tap works");
+    for(unsigned size=16;size<=496;size+=16) {
+        TouchWire<PacedSlave> bus;
+        auto &s=bus.pins;
+        bus.owner=&s;bus.check=[](void *){return true;};
+        uint8_t buf[496]={};
+        clockTicks=0;s.period=850;
+        assert(bus.transfer(0x61,buf,size) && bus.completedBytes==size && bus.stoppedOk);
+        assert(clockTicks/1000<48+size);
+        s={};clockTicks=0;s.period=600;s.pauseAt=size/2;s.pauseUs=55000;
+        assert(!bus.transfer(0x61,buf,size) && bus.fault==WireTimeout && bus.completedBytes==size/2-1);
+        assert(bus.stoppedOk && s.stops==1 && s.lastNack==size/2);
+        s={};clockTicks=0;s.period=5000;
+        assert(!bus.transfer(0x61,buf,size) && bus.fault==WireTimeout && bus.stoppedOk);
+        assert(bus.completedBytes<size && clockTicks/1000>=48+size && clockTicks/1000<=48+size+5);
+        for(unsigned late: {size/2,size}) {
+            s={};clockTicks=0;s.period=600;s.lateAck=late;
+            assert(!bus.transfer(0x61,buf,size) && bus.fault==WireTimeout && bus.stoppedOk);
+            assert(bus.firstDelay==(late<size?decltype(bus)::ByteDeadline:decltype(bus)::EndDeadline));
+            assert(bus.completedBytes==late && s.stops==1 && s.lastNack==(late<size?late+1:late));
+        }
+    }
+    puts("PASS all 31 continuation lengths, stalled byte, late ACK and final NACK, global bound, STOP and no partial success");
+    using namespace x710input;
+    for(unsigned rot: {0u,1u})for(unsigned held: {680u,750u}) {
+        Surface t={};t.rotation=rot;MockSink o;
+        Finger p=rot?Finger{5,5,true}:Finger{5,2555,true};
+        assert(t.event(o,0,1,p,1000));
+        uint8_t release[16]={0xc0};
+        assert(t.batch(o,release,16,1000+held+160,1000+held));
+        assert(!o.down && !o.up && o.shortcuts==unsigned(rot && held>=700));
+        assert(t.pending==unsigned(!rot && held>=700));
+    }
+    puts("PASS long release transfer cannot trigger false calibration or accessibility shortcut");
+#endif
+}
+
 static void wireTests() {
+    progressTests();
     using namespace trial;
     TouchWire<Slave> x;
     Slave &s=x.pins;
@@ -863,6 +1013,44 @@ static void wireTests() {
     assert(pads.restore() && !pins[44*0x400] && !pins[45*0x400]);
     puts("PASS open drain ID, scan, 16/496-byte reads, ACK, NACK, repeated START, stretch, arbitration, deadline and ownership loss");
 }
+static void calibrationTests() {
+    using namespace x710input;
+    Surface t={};MockSink o;
+    const Finger p={5,2555,true},other={601,702,true};
+    auto hold=[&](Finger x,unsigned start,unsigned duration) {
+        assert(t.event(o,0,1,x,start) && t.event(o,0,3,x,start+duration));
+    };
+    uint8_t notice[16]={0xf3,0xc2,1};
+    assert(t.batch(o,notice,16,200) && t.refusals==2);
+    notice[1]=0;
+    assert(t.batch(o,notice,16,300) && t.refusals==3);
+    assert(t.event(o,0,1,p,400) && t.event(o,1,1,p,500) && t.refusals==7);
+    assert(t.event(o,1,3,p,600) && t.event(o,0,3,p,610));
+    assert(t.event(o,0,1,p,700) && t.event(o,0,2,other,800) && t.refusals==15);
+    assert(t.event(o,0,3,p,900));
+    hold(p,1000,400);assert(t.refusals==31);
+    hold(p,2000,2500);assert(t.refusals==63);
+    hold(other,5000,1000);assert(t.refusals==127);
+    hold(p,7000,1000);hold(p,8500,1000);assert(t.refusals==255 && !t.rotation);
+    assert(!o.down && !o.up && !o.shortcuts);
+    t={};hold(p,0,1000);assert(t.tick(o,11001) && t.refusals==32);
+    t={};t.rotation=1;assert(t.batch(o,notice,16,13000) && !t.refusals);
+    for(unsigned n:{14u,15u})for(unsigned offset=1;offset<n;++offset) {
+        uint8_t data[240]={};
+        for(unsigned j=0;j<n;++j) {
+            auto e=data+16*j;
+            e[0]=j==0?0x40:0x80;e[1]=0;e[2]=159;e[3]=15;
+            // A later ordinary coordinate may reflect additional queued events.
+            e[7]=uint8_t(n-1);
+            if(j==offset){e[0]=0xf3;e[1]=0xc2;e[2]=e[3]=0;e[7]=uint8_t(n-1-j);}
+        }
+        t={};assert(t.batch(o,data,16*n,100,5) && !t.refusals);
+        assert(t.event(o,0,3,p,1150) && t.pending==1);
+        data[16*offset+7]++;
+        t={};assert(t.batch(o,data,16*n,100,5) && t.refusals==2 && !t.pending);
+    }
+    puts("PASS eight refusal flags only while calibrating, C2 in every continuation slot of 14 and 15 events");
+}
 static void cancellationTests() {
     using namespace x710input;
     Surface s;MockSink k;
@@ -893,10 +1081,10 @@ static void inputTests() {
     wireTests();
     supplyTests();
     reproduceTimeout();
-    gpioInputTest();
+    testLongGestures();gpioInputTest();
     linkTests();
     sampleTests();
-    cancellationTests();
+    calibrationTests();cancellationTests();
     using namespace x710input;
     uint8_t id[5]={'S','T',0x39,0x36,3};
     assert(signature(id));for(auto &v:id){v^=1;assert(!signature(id));v^=1;}
@@ -952,7 +1140,7 @@ static void inputTests() {
     refused(3u<<8,~0u,trial::InterfaceUnreadable,"[x710 input2] 25 ");
     trialSetup();xi=4;x710_io_start();assert(!started);
     for(unsigned mode : {5u,6u}) {
-        for(const char *prior : {"X710M168","X710M169","X710M1610","X710M1611","X710M1612","X710M1613","X710M161"}) {
+        for(const char *prior : {"X710M168","X710M169","X710M1610","X710M1611","X710M1612","X710M1613","X710M1614","X710M161"}) {
             trialSetup();buildTag=prior;xi=mode;x710_io_start();
             assert(!started && !threadCount && !opened && !reads);
         }
@@ -998,7 +1186,7 @@ static void inputTests() {
     assert(x710_io_report(statusLine,sizeof statusLine) && strstr(statusLine," touch=3f"));
     puts("PASS double ID then 30/62/A0, FIFO failure stops, C2 interleave, calibration hover, press and release milestones");
     puts("PASS integration: mock GENI chip handshake, scan command, calibration, system shortcut, click, release and exit");
-    puts("PASS X710M1614 gated GENI and clock owner simulation, ID refusal, inherited supply checks, HID failure and cleanup");
+    puts("PASS X710M1615 gated GENI and clock owner simulation, ID refusal, inherited supply checks, HID failure and cleanup");
 }
 
 int main() {

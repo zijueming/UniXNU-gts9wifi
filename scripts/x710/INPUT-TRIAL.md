@@ -1,8 +1,8 @@
-# SM-X710 M16.14 single-finger input trial
+# SM-X710 M16.15 single-finger input trial
 
 The release uses --io-stage <prepared> --paired --board --input-trial --touch-first.
-The three-second countdown selects TOUCH (control, X710M1614, xi=5).
-CHECK (chip, X710M1614, xi=6) stops after two matching IDs, with no scan
+The three-second countdown selects TOUCH (control, X710M1615, xi=5).
+CHECK (chip, X710M1615, xi=6) stops after two matching IDs, with no scan
 or HID. The M16.6 observer (xnu, X710M166, xi=1) is unchanged. The
 highlight interval is ten seconds.
 
@@ -97,8 +97,8 @@ Unknown mixtures can cancel input. No chip firmware is installed.
 See the [Samsung STM driver](https://github.com/samsung-sm8550-tab/android_kernel_samsung_sm8550/blob/038b7c0528e25fea9849b56df821649abdea1b23/drivers/input/touchscreen/stm/fts1ba90a/fts_ts.c#L1647-L1657).
 
 After the landscape login window is steady, wait about 20 seconds. Use
-one finger about 1 cm inside the top left, hold for one second and lift.
-Within ten seconds hold the bottom right for one second and lift.
+one finger about 1 cm inside the top left, hold for about 1.4 seconds and lift.
+Within ten seconds hold the bottom right for about 1.4 seconds and lift.
 The calibration window lasts 30 minutes from scan start. On acceptance,
 the driver sends a hover at the center, without clicking. Tap a harmless
 target. To try a drag, hold for half a second, slide slowly and lift.
@@ -147,10 +147,13 @@ The host tests simulate both edges of the wire protocol, failure exits,
 input cancellation and packet handling. Only real hardware can validate
 timing, chip state, orientation, UI response and keyboard availability.
 
-## M16.14 FIFO timeout recovery
+## M16.15 FIFO timeout recovery
 
-Only 60 and 61 event reads get extra timing margin. The event deadline
-is 48 + ceil(bytes / 3) milliseconds. Clock stretching is bounded by
+The first 16-byte 0x60 read retains its 54 ms deadline. The 0x61
+continuation gets a 48 ms progress window renewed on accepted bytes.
+The entire read is bounded by 48 ms plus 1 ms per requested byte.
+The driver checks deadlines at byte boundaries and on completion.
+An ACK arriving after the deadline cannot extend it. Clock stretching is bounded by
 1000 samples with a 2 microsecond delay and regular ownership checks.
 No clock or data line is driven high.
 
@@ -170,3 +173,18 @@ word gives completed clears in 31..28, requested length in 27..16 and
 accepted bytes in 15..0. This is not a FIFO dequeue index. A clear
 does not confirm resynchronization. A release report can be issued for
 error cleanup. No coordinates or actual event contents are logged.
+
+## Calibration checks
+
+Measure the minimum hold from the end of the press batch to the start
+of the release batch. The transfer itself cannot supply the missing
+hold time. On completing calibration, ignore the rest of that batch
+before sending the center hover. A new press can start in a later read.
+
+Optional cal=hh records cumulative refusal reasons during calibration.
+Bits 01 and 02 flag mixed or non-normal input and an unexpected C2
+notice, respectively. Bit 04 covers overlapping presses or contacts.
+Bit 08 marks excess motion, 10 a short hold, 20 a long hold or timeout,
+40 a hold outside the two corners, and 80 repeating the same corner.
+The mask remains available after calibration. It carries no coordinates,
+gesture sequence, event payload, key values or contact counts.

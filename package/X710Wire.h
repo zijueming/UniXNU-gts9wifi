@@ -238,13 +238,26 @@ template<class Pads> struct TouchWire {
         startedAt=millis();
         // Extra scheduling margin only for event FIFO reads. Keep the
         // original ID, mode setup and zero-payload write timing unchanged.
-        deadline=startedAt+(eventRead?48u:12u)+(n+2)/3;
+        const bool bulk=cmd==0x61;
+        // Only continuations get a progress window. At most 48 ms without
+        // an accepted byte, and at most 544 ms even for the 496-byte case.
+        const uint64_t limit=startedAt+48u+n;
+        deadline=bulk?startedAt+48u:startedAt+(eventRead?48u:12u)+(n+2)/3;
         bool ok=owns() && idle() && start(false) && send(0x92) && send(cmd);
         if(ok && out) {
             ok=start(true) && send(0x93);
             for(unsigned i=0;ok && i<n;++i) {
                 ok=read(out[i],i+1==n);
-                if(ok)++completedBytes;
+                if(ok) {
+                    ++completedBytes;
+                    // Never revive a transfer if time ran out in its ACK phase.
+                    // Keep the normal NACK/STOP path on the following byte,
+                    // or the existing final deadline check on the final STOP.
+                    if(bulk) {
+                        const uint64_t now=millis();
+                        if(now<deadline)deadline=now+48u<limit?now+48u:limit;
+                    }
+                }
             }
         } else if(ok && cmd==0x30)ok=send(0x61) && send(0);
         else if(ok && cmd==0xa0)ok=send(0) && send(1);
