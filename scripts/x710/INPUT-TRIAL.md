@@ -1,20 +1,20 @@
-# SM-X710 M16.12 power and I2C identification
+# SM-X710 M16.13 single-finger input trial
 
-The release uses --io-stage <prepared> --paired --board --input-trial --id-first.
-The first entry is the automatic STM ID check (X710M1612, xi=6). The second
-entry retains the M16.6 observer (X710M166, xi=1). Allow the three-second
-countdown to finish. The highlight interval is ten seconds. Neither release
-entry scans for touches or starts HID. The five-entry laboratory menu also
-contains an input experiment (xi=5) for use after successful identification.
+The release uses --io-stage <prepared> --paired --board --input-trial --touch-first.
+The three-second countdown selects TOUCH (control, X710M1613, xi=5).
+CHECK (chip, X710M1613, xi=6) stops after two matching IDs, with no scan
+or HID. The M16.6 observer (xnu, X710M166, xi=1) is unchanged. The
+highlight interval is ten seconds.
 
-Inspect the next matching SHLOG001 capture with scripts/m16/analyze.py and
-the exact release menu before starting any other kernel. A successful
-chip run ends at stage 28, with no cleanup, busy, HID or transfer errors.
+Inspect the next matching SHLOG001 capture with scripts/m16/analyze.py
+and the exact release menu before starting another kernel. Check the
+selected entry before interpreting the result. Only the isolated CHECK
+run is expected to finish at stage 28.
 
 ## Power and communication evidence
 
 After 200 display transfers the worker obtains two matching SPMI0 samples.
-Only the CHECK entry can submit active RPMh requests, and only from the exact
+Both TOUCH and CHECK can submit active RPMh requests, and only from the exact
 observed off configuration. A ready rail stays untouched. L12B also supplies
 the display. Neither rail is switched off or reset. No sleep or wake vote is
 issued. A failed second step leaves the IO vote in place until platform reset.
@@ -53,7 +53,6 @@ Changes abort the attempt. This tests a combined delay and timing profile,
 so success on that pair alone cannot distinguish the two effects.
 
 Only use the prepared SM-X710 image for this tablet's existing layout.
-The packaging options are --io-stage <prepared> --paired --board --input-trial.
 Keep the original boot backup and OrangeFox available.
 
 ## Electrical and timing assumptions
@@ -88,17 +87,24 @@ new pair after a bounded delay. Allow at most three pairs. Discard a partial mat
 A wrong signature, stuck line, timing fault or ownership loss stops the test.
 The wait is a trial margin. It cannot power a controller whose supply is off.
 
-## Laboratory input only
+## TOUCH operation
 
-After the landscape login window is steady, wait about 20 seconds. Hold
-top left for one second and lift. Within ten seconds hold bottom right for
-one second and lift. Calibration is silent and expires after three minutes.
-Try a harmless tap and release. Hold the top right for one second and lift
-for Option-Command-F5. The corner is reserved. Tap the system Accessibility
-Keyboard option if present and test deletion of dummy input before login.
-The keyboard HID only sends that fixed shortcut and its release.
-It cannot ensure the operating system presents a keyboard at login.
-Neither physical keyboard covers nor Bluetooth keyboards are included.
+After power verification and two matching STM signatures, send only the
+volatile setup sequence 30 61 00, wait 10 ms, send 62 then A0 00 01 and
+wait 50 ms. Read 16-byte FIFO events using 60 and 61. An F3 C2 notification
+with only the expected remaining-event count and zero padding is ignored.
+Unknown mixtures can cancel input. No chip firmware is installed.
+See the [Samsung STM driver](https://github.com/samsung-sm8550-tab/android_kernel_samsung_sm8550/blob/038b7c0528e25fea9849b56df821649abdea1b23/drivers/input/touchscreen/stm/fts1ba90a/fts_ts.c#L1647-L1657).
+
+After the landscape login window is steady, wait about 20 seconds. Use
+one finger about 1 cm inside the top left, hold for one second and lift.
+Within ten seconds hold the bottom right for one second and lift.
+The calibration window lasts 30 minutes from scan start. On acceptance,
+the driver sends a hover at the center, without clicking. Tap a harmless
+target. To try a drag, hold for half a second, slide slowly and lift.
+Avoid the top-right corner during normal tests. A deliberate hold there
+requests Option-Command-F5 after calibration. This fixed shortcut cannot
+guarantee an on-screen keyboard. No password is needed for the test.
 
 ## Diagnostics
 
@@ -107,6 +113,11 @@ Use scripts/m16/analyze.py with the matching menu and binary log.
 Paths 0, 1 and 2 indicate pre-selection, GENI FIFO and GPIO I2C.
 Stage 28 means both IDs matched in the isolated test. In the full test
 16 means scan accepted, 37 a finger was seen and 17 calibration completed.
+The cumulative touch field is hexadecimal. Masks 01, 02, 04, 08 record
+successful scan setup transfers, a recognized finger, the first accepted
+corner and completed calibration. Masks 10, 20, 40 indicate submission
+of a press, release and drag. A missing pointer HID can still produce
+scan and finger evidence at stage 14. An ACK alone does not prove events.
 HID bits 1, 2 and 4 indicate event driver load or presence, pointer start
 and shortcut device start. Bits 8 and 16 indicate successful pointer and
 shortcut report submission. Bit 32 signals a shortcut failure.
@@ -129,7 +140,7 @@ E captures the failing observation, which can differ from D if a later
 stability sample fails. Check 0 means no recorded line refusal, 1 invalid
 after configuration, 2 initial guard failure, 3 retry guard failure, 4
 ownership or configuration change and 5 an idle failure during ID transfer.
-A zero check alone cannot confirm identity. Require stage 28 and cleanup=0.
+A zero check alone cannot confirm identity. For CHECK require stage 28 and cleanup=0.
 Use the exact matching menu for each version, including M16.8 and M16.9.
 
 The host tests simulate both edges of the wire protocol, failure exits,

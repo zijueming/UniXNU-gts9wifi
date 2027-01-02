@@ -361,6 +361,26 @@ def power_report(match,code,path,retry,err,suffix,init=None):
     return state
 
 
+def touch_report(mask, code, menu_id, route, previous):
+    """Decode cumulative milestones, without inferring any desktop response."""
+    # First scan, finger, both corners and a press must be observed in order.
+    # A release and a drag can occur in either order across multiple presses.
+    require(mask in (0,1,3,7,15,31,63,95,127) and (mask & previous)==previous,
+            'invalid or regressing touch milestones')
+    require(not mask or (menu_id=='control' and code!=38), 'touch activity outside pointer mode')
+    if mask:
+        require(route['path']=='geni-fifo' or
+                (route['path']=='gpio-i2c' and route['gpio_pairs'][-1:]==['matched-pair']),
+                'scan without chip identification')
+    # The worker can add flags between sampling the stage and the mask.
+    minimum={16:1,37:3,17:15}.get(code,0)
+    require((mask & minimum)==minimum,'missing touch milestones for input stage')
+    return dict(touch_mask=mask, scan_succeeded=bool(mask&1), finger_seen=bool(mask&2),
+                first_corner_accepted=bool(mask&4), calibration_complete=bool(mask&8),
+                press_submitted=bool(mask&16), release_submitted=bool(mask&32),
+                drag_submitted=bool(mask&64))
+
+
 def analyze(data, menu):
     summary, msg, rows = decode(data)
     lines = {m.groups() for row in rows for m in re.finditer(
@@ -392,7 +412,8 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    with_init=summary['tag']=='X710M1612'
+    with_touch=summary['tag']=='X710M1613'
+    with_init=with_touch or summary['tag']=='X710M1612'
     with_power=with_init or summary['tag']=='X710M1611'
     with_lines=with_power or summary['tag']=='X710M1610'
     with_retries=with_lines or summary['tag']=='X710M169'
@@ -413,6 +434,7 @@ def analyze(data, menu):
         if with_power:names+=('rail-inactive',)
         observed_protocol=None
         chip_result=None
+        touch_mask=0
         stages=[]
         for row in rows:
             reports=[s for s in row.splitlines() if s.startswith('[x710 ')]
@@ -420,6 +442,8 @@ def analyze(data, menu):
             if reports:
                 line=reports[0]
                 if current:
+                    touch=re.search(r' touch=([0-9a-f]{2})$',line)
+                    if touch:line=line[:touch.start()]
                     init=re.search(r' init=([0-9a-f]{8}) mid=([0-9a-f]{8})\.([0-9a-f]{8})$',line)
                     if init:line=line[:init.start()]
                     power=re.search(r' pwr=([0-9a-f]{8})\.([0-9a-f]{8})/([0-9a-f]{8})\.([0-9a-f]{8}) tries=([0-9]{3})$',line)
@@ -452,9 +476,13 @@ def analyze(data, menu):
                         route.update(line_report(levels,code,err,route.get('id_retries',0)))
                     require(bool(power)==(with_power and code not in (1,2)),'missing or unexpected rail data')
                     require(bool(init)==(with_init and code not in (1,2)),'missing or unexpected supply result')
+                    require(bool(touch)==(with_touch and code not in (1,2)),'missing or unexpected touch milestones')
                     if init and code==38:
                         require(not (busy or cleanup or flags),'supply refusal with input or cleanup activity')
                     if power:route.update(power_report(power,code,path,route.get('id_retries',0),err,suffix,init))
+                    if touch:
+                        route.update(touch_report(int(touch[1],16),code,summary['menu_id'],route,touch_mask))
+                        touch_mask=route['touch_mask']
                     if with_retries and summary['menu_id']=='chip':
                         if code==28:
                             require(path in (1,2) and not (err or busy or cleanup),'inconsistent ID success')
@@ -489,7 +517,7 @@ def analyze(data, menu):
         require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1',want}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168','X710M169','X710M1610','X710M1611','X710M1612')
+        paired=trial or summary['tag'] in ('X710M165','X710M166')
         prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
         if paired:

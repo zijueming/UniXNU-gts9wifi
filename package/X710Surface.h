@@ -10,6 +10,14 @@ static inline bool signature(const uint8_t *id) {
     return id && id[0]=='S' && id[1]=='T' && id[2]==0x39 && id[3]==0x36 && id[4]==3;
 }
 static inline unsigned diff(unsigned a,unsigned b) {return a>b?a-b:b-a;}
+// SM-X710: Samsung's FTS vendor-event branch logs F3 C2 without
+// cancelling the contact. Only admit the exact observed prefix with
+// zero padding and a consistent FIFO count. Keep all other guards.
+static inline bool c2Notice(const uint8_t *e,unsigned remaining) {
+    if(e[0]!=0xf3 || e[1]!=0xc2 || e[7]!=remaining)return false;
+    for(unsigned i=2;i<16;++i)if(i!=7 && e[i])return false;
+    return true;
+}
 static inline unsigned corner(Finger p) {
     if(p.x<240 && p.y>=2176)return 1;  // top left, clockwise
     if(p.x>=1360 && p.y<384)return 2;  // top left, counterclockwise
@@ -40,12 +48,16 @@ struct Surface {
         blocked=true;gesture=false;pending=0;firstCorner=0;
         return release(sink);
     }
-    template<class Sink> bool tick(Sink &sink,uint64_t ms) {
+    template<class Sink> bool expire(Sink &sink,uint64_t ms) {
         if(pending && ms-firstCorner>10000)pending=0;
         if((count || blocked) && ms-activity>=2500) {
             if(!abort(sink))return false;
             owner=10;count=0;blocked=false;
         }
+        return true;
+    }
+    template<class Sink> bool tick(Sink &sink,uint64_t ms) {
+        if(!expire(sink,ms))return false;
         if(owner<10 && count && rotation && !gesture && !blocked && !down && ms-since>=65)
             return commit(sink);
         return true;
@@ -107,10 +119,12 @@ struct Surface {
         if(!buf[0])return tick(sink,ms);
         // Reject a mixed batch before forwarding even its first tap.
         unsigned ids=count;
-        bool mixed=false;
+        bool mixed=false,hasContact=false;
         for(unsigned i=0;i<bytes;i+=16) {
             const auto e=buf+i;
+            if(c2Notice(e,(bytes-i)/16-1))continue;
             if((e[0]&3u) || (e[6]>>6) || (e[7]>>6)){mixed=true;continue;}
+            hasContact=true;
             ids|=1u<<((e[0]>>2)&15);
         }
         if(mixed || (ids&(ids-1))) {
@@ -126,8 +140,12 @@ struct Surface {
             blocked=count!=0;
             return true;
         }
+        // Never let a notice alone press a button, extend a hold or
+        // prevent a lost-up timeout. It cannot initiate an input.
+        if(!hasContact)return expire(sink,ms);
         for(unsigned i=0;i<bytes;i+=16) {
             const auto e=buf+i;
+            if(c2Notice(e,(bytes-i)/16-1))continue;
             const unsigned id=(e[0]>>2)&15, phase=e[0]>>6;
             Finger p={16u*e[1]+e[3]/16,16u*e[2]+(e[3]&15),phase!=3};
             if(!event(sink,id,phase,p,ms))return false;

@@ -96,9 +96,9 @@ static unsigned mode() {
         m=3;
         if(half==2 && dpu==0 && ((xb==1 && !strcmp(tag,"X710M163A")) ||
                                 (xb==2 && !strcmp(tag,"X710M163B"))))m=xb;
-        if(half==2 && dpu==0 && xb==1 && (!strcmp(tag,"X710M164") || !strcmp(tag,"X710M165") || !strcmp(tag,"X710M166") || !strcmp(tag,"X710M1612"))) {
+        if(half==2 && dpu==0 && xb==1 && (!strcmp(tag,"X710M164") || !strcmp(tag,"X710M165") || !strcmp(tag,"X710M166") || !strcmp(tag,"X710M1613"))) {
             unsigned xi=0;
-            if(PE_parse_boot_argn("xi",&xi,sizeof xi) && (!strcmp(tag,"X710M1612")?(xi==5 || xi==6):xi==1))m=!strcmp(tag,"X710M164")?4:5;
+            if(PE_parse_boot_argn("xi",&xi,sizeof xi) && (!strcmp(tag,"X710M1613")?(xi==5 || xi==6):xi==1))m=!strcmp(tag,"X710M164")?4:5;
         }
         __atomic_store_n(&cached,m,__ATOMIC_RELEASE);
     }

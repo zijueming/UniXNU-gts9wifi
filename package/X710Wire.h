@@ -111,7 +111,8 @@ struct TouchPads {
     }
 };
 
-// Allow only chip ID, a single event, the rest of that batch and scan enable.
+// Read ID and the event FIFO. Writes are limited to the three fixed volatile
+// commands for this board. No address, arbitrary payload, reset or flash API.
 // START, repeated START and STOP have distinct waveforms. On arbitration loss
 // just float both pins. No forced STOP, reset clocks or bus-clear pulses.
 template<class Pads> struct TouchWire {
@@ -219,14 +220,16 @@ template<class Pads> struct TouchWire {
     bool transfer(unsigned cmd,uint8_t *out,unsigned n) {
         fault=WireOk;cleanStop=false;rejectedByte=0;nackStopped=false;
         if(!((out && ((cmd==0x22 && n==5) || (cmd==0x60 && n==16) ||
-                   (cmd==0x61 && n && n<=496 && !(n%16)))) || (!out && !n && cmd==0xa0)))
+                   (cmd==0x61 && n && n<=496 && !(n%16)))) || (!out && !n && (cmd==0x30 || cmd==0x62 || cmd==0xa0))))
             return fail(WireInvalid);
         deadline=millis()+12+(n+2)/3;
         bool ok=owns() && idle() && start(false) && send(0x92) && send(cmd);
         if(ok && out) {
             ok=start(true) && send(0x93);
             for(unsigned i=0;ok && i<n;++i)ok=read(out[i],i+1==n);
-        } else if(ok)ok=send(0) && send(1);
+        } else if(ok && cmd==0x30)ok=send(0x61) && send(0);
+        else if(ok && cmd==0xa0)ok=send(0) && send(1);
+        // 0x62 (clear pending events) has no payload.
         if(ok || fault==WireNack || cleanStop) {
             const bool stopped=owns() && stop();
             nackStopped=stopped && fault==WireNack;

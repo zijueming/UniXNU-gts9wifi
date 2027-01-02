@@ -51,8 +51,9 @@ def verify(dest, source, loader, codec, bands=None):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    trial = info['version'] == 'M16.12'
+    trial = info['version'] == 'M16.13'
     id_first = trial and info['input_trial'] == 'id-only'
+    touch_first = trial and info['input_trial'] == 'pointer'
     board = trial or info['version'] == 'M16.6'
     paired = board or info['version'] == 'M16.5'
     io_probe = paired or info['version'] == 'M16.4'
@@ -73,14 +74,16 @@ def verify(dest, source, loader, codec, bands=None):
         assert after[-1][:2] == (b.JOB, 0o644)
         print('PASS all 364 existing addon entries and modes unchanged, 1 added')
     new = tomllib.loads((extract/'unixnu.toml').read_text())
-    expected_boot = {'default':'chip', 'timeout':3, 'rotate':10} if id_first else {'default':'xnu', 'timeout':3}
+    expected_boot = {'default':'xnu', 'timeout':3}
+    if id_first or touch_first:
+        expected_boot.update(default='control' if touch_first else 'chip', rotate=10)
     assert new['boot'] == expected_boot and not new['kits']['autoload']
     extra = []
     if io_probe:
         if board:
-            if trial and not id_first:extra=['chip']
+            if trial and not (id_first or touch_first):extra=['chip']
             assert info['touch_id'] is None
-            assert info['touch_hid_enabled'] is False and info['x710_wifi_firmware_added'] is False
+            assert info['touch_hid_enabled'] is touch_first and info['x710_wifi_firmware_added'] is False
         else:
             extra = ['observe','identify']
         if info['touch_id'] is not None:
@@ -96,16 +99,19 @@ def verify(dest, source, loader, codec, bands=None):
             if board:
                 assert b.BOARD.encode() in k and b' board2 ' in k
                 if trial:
-                    assert info['input_trial'] in ('id-only','opt-in') and not info['pointer_tested'] and not info['keyboard_tested']
-                    assert info['menu_sha256'] == (b.ID_FIRST_MENU if id_first else b.LAB_MENU)
-                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b' init=%08x mid=%08x.%08x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
+                    assert info['input_trial'] in ('id-only','opt-in','pointer') and not info['pointer_tested'] and not info['keyboard_tested']
+                    assert info['menu_sha256'] == (b.TOUCH_FIRST_MENU if touch_first else b.ID_FIRST_MENU if id_first else b.LAB_MENU)
+                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b' init=%08x mid=%08x.%08x',b' touch=%02x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
             assert info['default_args'] == new['entry'][0]['args']
     ids = ['chip','xnu'] if id_first else ['xnu','control',*extra,'reset','shutdown']
+    if touch_first:
+        ids = ['control','chip','xnu']
     assert [e['id'] for e in new['entry']] == ids
-    for entry in new['entry'][2+len(extra):]:
+    actions = [] if (id_first or touch_first) else new['entry'][2+len(extra):]
+    for entry in actions:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.12')
+    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.13')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
     if bands:
@@ -115,6 +121,8 @@ def verify(dest, source, loader, codec, bands=None):
         tags = (live if io_probe else b.BAND_TAGS) + ((b.INPUT,) if trial else b.IO_TAGS[:len(extra)])
         if id_first:
             tags = (b.INPUT,b.BOARD)
+        elif touch_first:
+            tags = (b.INPUT,b.INPUT,b.BOARD)
     for e, tag in zip(new['entry'], tags):
         assert e['type'] == 'xnu' and e['path'] == 'Payloads/kernel.macho' and e['initrd'] == 'Payloads/scratch-data.img'
         expected = old['default_args'].replace('build-tag=X710r10', 'log-power=1 build-tag='+tag)

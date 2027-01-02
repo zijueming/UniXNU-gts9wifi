@@ -27,15 +27,20 @@ enum Stage : unsigned {Waiting=1,NoDisplay,NoMap,NoBoard,InUse,NoClock,NoProtoco
 static unsigned wirePath,wireError,hidFlags,busyMask,cleanupError;
 static void noteHid(unsigned flag){__atomic_fetch_or(&hidFlags,flag,__ATOMIC_RELEASE);}
 static bool identifyOnly;
+// Monotonic facts only. No coordinates, event history or typed data.
+static unsigned touchFlags;
+static void noteTouch(unsigned bits) {__atomic_fetch_or(&touchFlags,bits,__ATOMIC_RELEASE);}
 static unsigned idRetries;
 static unsigned lineInfo; // first pre-mux, post-mux, settled, last guard, then check code
 static unsigned idNackSlot; // 1..3 for first ID, 4..6 for second, zero if unavailable.
 static unsigned observedProtocol;
-// Only the CHECK profile may request a missing supply.
+// Only the two explicitly gated M16.13 profiles may request a missing supply.
 static unsigned powerData[6]={},rounds,initReport;
+static bool enabled(bool &idOnly);
 static bool initializeSupplies() {
     supply::Trace t;
-    const auto reason=supply::provision<Window>(t,identifyOnly);
+    bool mode=false;
+    const auto reason=supply::provision<Window>(t,enabled(mode) && mode==identifyOnly);
     if(reason!=supply::Good)readPower<Window>(t.after);
     for(unsigned i=0;i<2;++i) {
         __atomic_store_n(&powerData[i],t.before[i],__ATOMIC_RELAXED);
@@ -97,13 +102,19 @@ static unsigned report(char *out,unsigned n) {
         if(added<=0 || unsigned(added)>=left)return 0;
         k+=added;
     }
+    if(stage!=Waiting && stage!=NoDisplay && k>0 && unsigned(k)<n) {
+        const unsigned left=n-unsigned(k);
+        const int added=snprintf(out+k,left," touch=%02x",__atomic_load_n(&touchFlags,__ATOMIC_ACQUIRE));
+        if(added<=0 || unsigned(added)>=left)return 0;
+        k+=added;
+    }
     return k>0 && unsigned(k)<n?unsigned(k):0;
 }
 static bool enabled(bool &idOnly) {
     unsigned val=0;
     char tag[32]={};
     if(!PE_parse_boot_argn("xi",&val,sizeof val) || (val!=5 && val!=6) ||
-       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1612"))return false;
+       !PE_parse_boot_argn("build-tag",tag,sizeof tag) || strcmp(tag,"X710M1613"))return false;
     idOnly=val==6;
     const char *exclude[]={"keyboard","touch","touch-hid","bluetooth","wifi","swipe","ti",
                            "offline-hid-input","offline-hid-home","buttons","adsp","audio","dp"};
@@ -115,11 +126,18 @@ static bool enabled(bool &idOnly) {
 }
 struct Sink {
     void *ctx=nullptr,*keys=nullptr;
-    bool held=false;
+    bool held=false,pressedBefore=false;
+    Finger previous={};
     bool point(Finger p,bool pressed) {
         uint8_t b[6];x710input::pointer(b,p,pressed);
         const bool ok=x710_pointer_emit(ctx,b,sizeof b);
-        if(ok)noteHid(8);
+        if(ok) {
+            noteHid(8);
+            if(pressed && !pressedBefore)noteTouch(16);
+            if(!pressed && pressedBefore)noteTouch(32);
+            if(pressed && pressedBefore && (previous.x!=p.x || previous.y!=p.y))noteTouch(64);
+            previous=p;pressedBefore=pressed;
+        }
         return ok;
     }
     bool releaseKeys() {
@@ -347,11 +365,12 @@ struct Session {
         return identifyOnly?Identified:Calibrate;
     }
     bool ready() const {return running() && !eng.bad && stableLines() && quiet(eng.p);}
-    bool scan() {
-        // Enable the volatile scan mode only after both chip matches.
-        if(software)return exchange(0xa0,nullptr,0);
-        const uint8_t sense[]={0xa0,0,1};
-        if(!ready() || geni_i2c_start_write_bytes(&bus,sense,sizeof sense))return false;
+    bool setupCommand(unsigned command) {
+        if(identifyOnly || (command!=0x30 && command!=0x62 && command!=0xa0))return false;
+        if(software)return exchange(command,nullptr,0);
+        const uint8_t functions[]={0x30,0x61,0},clear[]={0x62},sense[]={0xa0,0,1};
+        const auto data=command==0x30?functions:command==0x62?clear:sense;
+        if(!ready() || geni_i2c_start_write_bytes(&bus,data,command==0x62?1:3))return false;
         for(unsigned round=0;round<3;++round) {
             for(unsigned n=0;n<240;++n) {
                 const int rc=geni_i2c_poll(&bus);
@@ -361,6 +380,16 @@ struct Session {
             if(geni_i2c_timeout(&bus)==GeniFailed)break;
         }
         return false;
+    }
+    bool scan() {
+        // Both IDs already matched. Enable touch/palm/wet detection, drop
+        // events from startup, then request normal mutual/self scanning.
+        if(!setupCommand(0x30))return false;
+        IOSleep(10);
+        if(!setupCommand(0x62) || !setupCommand(0xa0))return false;
+        IOSleep(50);
+        noteTouch(1);
+        return true;
     }
     bool finish() {
         // Software path never programmed the SE. Release lines even if
@@ -391,12 +420,13 @@ struct Session {
     }
     Stage loop(Sink &sink,x710input::Surface &surface) {
         if(!scan())return software?WireScanFailure:NoScan;
-        mark(Calibrate);
+        mark(sink.ctx?Calibrate:NoHid);
         const uint64_t start=millis();
         unsigned idle=0;
         for(;;) {
             IOSleep(10);
-            if(!surface.rotation && millis()-start>180000)return Stopped;
+            // Allow enough time for the operator to see the login window.
+            if(!surface.rotation && millis()-start>1800000)return sink.ctx?Stopped:NoHid;
             const auto irq=pads.p[25*0x400+1];
             if(irq==~0u || (pads.p[25*0x400]&0x23c))return BadMux;
             if((irq&1) && ++idle<10)continue;
@@ -411,15 +441,37 @@ struct Session {
             const unsigned n=data[7]&63u;
             if(n>=batchMax)return BadFrame;
             if(n && !readEvents(0x61,data+eventBytes,n*eventBytes))return software?WireReadFailure:ReadFailed;
+            if(!sink.ctx) {
+                // Registration may fail independently. Check for a valid press
+                // without ever trying to use a missing HID device.
+                Frame frame={};
+                if(!decode(frame,data,(1+n)*eventBytes))return BadFrame;
+                for(unsigned i=0;i<=n;++i) {
+                    const auto e=data+i*eventBytes;
+                    if((e[0]&0xc3)==0x40 && !(e[6]>>6) && !(e[7]>>6)) {
+                        noteTouch(2);return NoHid;
+                    }
+                }
+                continue;
+            }
+            const bool calibrated=surface.rotation!=0;
             if(!surface.batch(sink,data,(1+n)*eventBytes,millis()))return surface.invalidFrame?BadFrame:HidFailed;
+            if(surface.seenFinger)noteTouch(2);
+            if(surface.pending)noteTouch(4);
             if(surface.seenFinger && !surface.rotation)mark(EventReceived);
-            if(surface.rotation)mark(Active);
+            if(surface.rotation && !calibrated) {
+                noteTouch(12);
+                // Confirm calibration with a single hover at screen center.
+                if(!sink.point(Finger{1280,800,false},false))return HidFailed;
+                mark(Active);
+            }
         }
     }
 };
 static void worker(void *,wait_result_t) {
     for(unsigned i=0;i<150 && native_legacy_transfer_calls<200;++i)IOSleep(500);
     if(native_legacy_transfer_calls<200){mark(NoDisplay);return;}
+    __atomic_store_n(&touchFlags,0u,__ATOMIC_RELAXED);
     __atomic_store_n(&rounds,0u,__ATOMIC_RELAXED);
     if(!initializeSupplies()){mark(RailInactive);return;}
     Session s;
@@ -429,10 +481,9 @@ static void worker(void *,wait_result_t) {
         Sink sink;bool eventDriver=false;
         sink.ctx=x710_pointer_open(&sink.keys,&eventDriver);
         noteHid((eventDriver?1u:0u)|(sink.ctx?2u:0u)|(sink.keys?4u:0u));
-        if(!sink.ctx)result=NoHid;
-        else {
-            x710input::Surface surface;
-            result=s.loop(sink,surface);
+        x710input::Surface surface;
+        result=s.loop(sink,surface);
+        if(sink.ctx) {
             for(unsigned i=0;i<3 && !surface.release(sink);++i)IOSleep(2);
             if(surface.down)result=HidFailed;
             if(!sink.releaseKeys())result=HidFailed;
