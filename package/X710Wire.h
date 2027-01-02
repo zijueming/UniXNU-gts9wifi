@@ -134,6 +134,8 @@ template<class Pads> struct TouchWire {
         }
         return true;
     }
+    // Only used for the third bounded ID pair, never for event reads.
+    unsigned idExtraUs=0;
     unsigned failedPair=0;
     bool idle() {
         for(unsigned i=0;i<4;++i) {
@@ -146,12 +148,12 @@ template<class Pads> struct TouchWire {
         }
         return true;
     }
-    bool rise() {
+    bool rise(int *early=nullptr) {
         if(!set(clock,false))return false;
         for(unsigned n=0;n<250;++n) {
             int v=pins.level(clock);
             if(v<0)return fail(WireOwner);
-            if(v) {IODelay(4);return pins.level(clock)==1 || fail(WireConflict);}
+            if(v) {if(early)*early=pins.level(data);IODelay(4+idExtraUs);return pins.level(clock)==1 || fail(WireConflict);}
             IODelay(2);
         }
         return fail(WireTimeout);
@@ -174,13 +176,19 @@ template<class Pads> struct TouchWire {
         IODelay(6);
         return idle();
     }
-    bool bit(bool low,bool checkHigh,unsigned &sample) {
+    bool bit(bool low,bool checkHigh,unsigned &sample,bool ack=false) {
         if(!set(data,low))return false;
-        IODelay(5);
-        if(!rise())return false;
+        IODelay(5+idExtraUs);
+        int early=-1;
+        const bool compare=ack && idExtraUs;
+        if(!rise(compare?&early:nullptr))return false;
         const int value=pins.level(data);
         if(value<0)return fail(WireOwner);
         if((checkHigh && !value) || (low && value))return fail(WireConflict);
+        if(compare) {
+            // Disagreement during the high phase is not a valid ACK or NACK.
+            if(early!=value)return fail(WireConflict);
+        }
         sample=unsigned(value);
         return set(clock,true);
     }
@@ -189,7 +197,7 @@ template<class Pads> struct TouchWire {
         unsigned sample=0;
         for(unsigned mask=128;mask;mask>>=1)
             if(!bit(!(v&mask),(v&mask)!=0,sample))return false;
-        if(!bit(false,false,sample))return false;
+        if(!bit(false,false,sample,true))return false;
         if(!sample)return true;
         rejectedByte=v;
         return fail(WireNack);

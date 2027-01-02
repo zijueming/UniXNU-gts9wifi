@@ -1,12 +1,37 @@
-# SM-X710 M16.10 input trial
+# SM-X710 M16.11 power and I2C identification
 
-The first menu entry keeps the M16.6 display and resource observer settings.
-Both other entries use X710M1610, the same display path and the same kernel.
-Use the third entry (xi=6) first. It stops after two matching STM chip ID
-reads. It does not send a scan command or attach HID devices. Inspect
-SHLOG001 for identified, the selected path, and successful cleanup.
-The second entry (xi=5) repeats both reads before enabling the input trial.
-The ID-only test and the full test are independent boots.
+The release uses --io-stage <prepared> --paired --board --input-trial --id-first.
+The first entry is the automatic STM ID check (X710M1611, xi=6). The second
+entry retains the M16.6 observer (X710M166, xi=1). Allow the three-second
+countdown to finish. The highlight interval is ten seconds. Neither release
+entry scans for touches or starts HID. The five-entry laboratory menu also
+contains an input experiment (xi=5) for use after successful identification.
+
+Inspect the next matching SHLOG001 capture with scripts/m16/analyze.py and
+the exact release menu before starting any other kernel. A successful
+chip run ends at stage 28, with no cleanup, busy, HID or transfer errors.
+
+## Power and communication evidence
+
+After 200 display transfers, the worker samples the two touch LDOs twice,
+50 ms apart, using SPMI0 v7 observer reads. L12B also supplies the display.
+No rail is switched, reprogrammed or reset. Each pwr group contains
+L12B.L14B in hex, before/after the delay. Each word packs EN_CTL, STATUS1
+and the raw 16-bit setpoint. These fields cannot measure output voltage.
+The ffffff01 through ffffff0d values are errors or unavailable data. See
+rail_sample in the decoder. A final sample with no enable or status bit
+and no pin enable selection stops at stage 38 before touching the bus.
+Unavailable readings retain the previous guarded ID procedure.
+
+The tries field has one digit per GPIO pair, left to right. Zero is unused.
+Digits 1/2/3 mean write address, ID command or read address NACK on the
+first read. Digits 4/5/6 mark the same phases on the second read. Digit 7
+is a full signature pair, 8 a mismatch and 9 another transfer error.
+After a clean NACK the first retry waits 10 ms. After a second clean NACK
+the last pair waits 400 ms with both outputs released, uses longer clock
+phases and compares SDA just after SCL rises and again before it falls.
+Changes abort the attempt. This tests a combined delay and timing profile,
+so success on that pair alone cannot distinguish the two effects.
 
 Only use the prepared SM-X710 image for this tablet's existing layout.
 The packaging options are --io-stage <prepared> --paired --board --input-trial.
@@ -40,11 +65,11 @@ the settling delay. Now a readable low after acquisition gets 35 ms with
 both outputs disabled. Invalid reads abort. Recheck ownership and require
 both lines high over four samples before attempting a pair. Only a NACK
 followed by a complete STOP, release and a valid deadline can start a
-new pair after 10 ms. Allow at most three pairs. Discard a partial match.
+new pair after a bounded delay. Allow at most three pairs. Discard a partial match.
 A wrong signature, stuck line, timing fault or ownership loss stops the test.
 The wait is a trial margin. It cannot power a controller whose supply is off.
 
-## Input
+## Laboratory input only
 
 After the landscape login window is steady, wait about 20 seconds. Hold
 top left for one second and lift. Within ten seconds hold bottom right for

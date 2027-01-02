@@ -304,6 +304,44 @@ def line_report(encoded, code, err, retry):
                                                   'ownership', 'id-transfer')[point])
 
 
+def rail_sample(token):
+    raw = int(token,16)
+    if raw >> 8 == 0xffffff:
+        reason=raw & 255
+        errors=('','core-map','version','count','missing','duplicate','observer-map','timeout',
+                'bus-error','wrong-type','unstable','remapped','invalid','not-sampled')
+        require(0 < reason < len(errors),'unknown SPMI failure')
+        return dict(valid=False,reason=errors[reason])
+    en,st,value=raw>>24,(raw>>16)&255,raw&65535
+    require(en!=255 and st!=255 and value!=65535,'invalid rail read')
+    return dict(valid=True,enable_raw=en,sw_enable=bool(en&128),status_raw=st,
+                status_bit7=bool(st&128),setpoint_raw=value,no_enable_bits=not bool((en&143) or (st&128)))
+
+
+def power_report(match,code,path,retry,err,suffix):
+    values=match.groups()
+    rails=[rail_sample(v) for v in values[:4]]
+    off=any(r.get('no_enable_bits',False) for r in rails[2:])
+    require(off==(code==38),'inconsistent rail guard')
+    if off:require(path==0 and not err,'rail stop after bus activation')
+    seq=values[4]
+    require(re.fullmatch(r'[1-6]{0,2}[0-9]0*',seq) and len(seq)==3,'bad ID history')
+    used=seq.rstrip('0')
+    require(len(used)<=retry+1 and (not retry or len(used)>=retry),'unexpected number of pairs')
+    if path!=2:require(not used,'GPIO history outside GPIO path')
+    if path==2 and code==28:require(used.endswith('7') and len(used)==retry+1,'incomplete signature pair')
+    if code==33:require(used.endswith('8'),'missing wrong chip outcome')
+    if code==32 and err==4:
+        require(len(used)==retry+1 and used[-1] in '123456','missing NACK history')
+        if suffix:require(int(used[-1])==3*(int(suffix[1])-1)+int(suffix[2]),'conflicting NACK history')
+    if path==2 and code in (29,30):require(not used,'ID transfer before pin acquisition')
+    if code==31:require(len(used)==retry or len(used)==retry+1 and used[-1] in '123456','bad line guard history')
+    names=('not-started','first-write-address','first-command','first-read-address',
+           'second-write-address','second-command','second-read-address','matched-pair','wrong-signature','bus-error')
+    return dict(ldo_before=dict(l12b=rails[0],l14b=rails[1]),ldo_after_50ms=dict(l12b=rails[2],l14b=rails[3]),
+                gpio_pairs=[names[int(i)] for i in used])
+
+
 def analyze(data, menu):
     summary, msg, rows = decode(data)
     lines = {m.groups() for row in rows for m in re.finditer(
@@ -335,7 +373,8 @@ def analyze(data, menu):
         require({mode,'dpu-scanout=0','fb-half=2','log-display=1'} <= set(choices[0]['args'].split()),
                 'menu does not select the M16.3 probe')
         summary['bands'] = band_report(rows, summary['tag'])
-    with_lines=summary['tag']=='X710M1610'
+    with_power=summary['tag']=='X710M1611'
+    with_lines=with_power or summary['tag']=='X710M1610'
     with_retries=with_lines or summary['tag']=='X710M169'
     current=with_retries or summary['tag']=='X710M168'
     trial=current or summary['tag']=='X710M167'
@@ -351,6 +390,7 @@ def analyze(data, menu):
         if current:
             names+=('identified','wire-engine-busy','wire-pins-busy','wire-lines-low','wire-id-failure',
                     'wire-wrong-chip','wire-scan-failure','wire-read-failure','wire-lost-owner','event-received')
+        if with_power:names+=('rail-inactive',)
         observed_protocol=None
         chip_result=None
         stages=[]
@@ -360,6 +400,8 @@ def analyze(data, menu):
             if reports:
                 line=reports[0]
                 if current:
+                    power=re.search(r' pwr=([0-9a-f]{8})\.([0-9a-f]{8})/([0-9a-f]{8})\.([0-9a-f]{8}) tries=([0-9]{3})$',line)
+                    if power:line=line[:power.start()]
                     levels=re.search(r' lines=([05679abdef]{4}) check=([0-5]) fail=([05679abdef])$',line)
                     if levels:line=line[:levels.start()]
                     retry=re.search(r' retries=([12])$',line)
@@ -386,6 +428,8 @@ def analyze(data, menu):
                         require(path==2,'wire stage outside GPIO path')
                     if levels:
                         route.update(line_report(levels,code,err,route.get('id_retries',0)))
+                    require(bool(power)==(with_power and code not in (1,2)),'missing or unexpected rail data')
+                    if power:route.update(power_report(power,code,path,route.get('id_retries',0),err,suffix))
                     if with_retries and summary['menu_id']=='chip':
                         if code==28:
                             require(path in (1,2) and not (err or busy or cleanup),'inconsistent ID success')
@@ -420,7 +464,7 @@ def analyze(data, menu):
         require({'dpu-scanout=0','fb-half=2','log-display=1','xb=1',want}<=set(choices[0]['args'].split()),
                 'inconsistent combined mode')
         summary['bands']=band_report(rows,summary['tag'])
-        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168','X710M169','X710M1610')
+        paired=summary['tag'] in ('X710M165','X710M166','X710M167','X710M168','X710M169','X710M1610','X710M1611')
         prefix='[display xs2] ' if paired else '[display xs1] '
         fields=('ready','deferred','resumed','timeout','unavailable')
         if paired:

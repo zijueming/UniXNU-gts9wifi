@@ -75,7 +75,7 @@ int main(int argc,char **argv) {
     modeArg=unsigned(atoi(argv[1]));tag=argv[2];
     halfArg=unsigned(atoi(argv[3]));dpuArg=unsigned(atoi(argv[4]));
     assert(mode()==unsigned(atoi(argv[5])));
-    const bool wide=(!strcmp(tag,"X710M165") || !strcmp(tag,"X710M166") || !strcmp(tag,"X710M1610")) && mode();
+    const bool wide=(!strcmp(tag,"X710M165") || !strcmp(tag,"X710M166") || !strcmp(tag,"X710M1611")) && mode();
     assert(wideTest()==wide);
     if((!strcmp(tag,"X710M164") && mode()) || wide) {
         assert(combined());

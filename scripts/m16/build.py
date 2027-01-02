@@ -30,7 +30,9 @@ BAND_TAGS = ('X710M163A', 'X710M163B')
 COMBINED = 'X710M164'
 PAIRED = 'X710M165'
 BOARD = 'X710M166'
-INPUT = 'X710M1610'
+INPUT = 'X710M1611'
+LAB_MENU = '7ad3a92d0c6ed52a9581a9db712ee5994785cf90bbf6b559bf4408dc8afdc5eb'
+ID_FIRST_MENU = '48b8b250817b4923c0b869242f9704154a78dc50f08d788c45fba30338ee0ae1'
 IO_TAGS = ('X710IOP', 'X710IOI', 'X710IOE')
 KERNEL = 'kernel.macho'
 IMAGE = 'Mu-gts9wifi-M16.1-display-boot.img'
@@ -125,8 +127,8 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
             entries[:2] = [('xnu', 'M16.6 - STM and Wi-Fi resource check', BOARD),
                            ('control', 'M16.5 settings - same kernel', PAIRED)]
             if input_trial:
-                entries[1]=('control','M16.10 TEST - finger pointer + accessibility',INPUT)
-                entries.append(('chip','M16.10 CHECK - STM ID only, no clicks',INPUT))
+                entries[1]=('control','M16.11 TEST - finger pointer + accessibility',INPUT)
+                entries.append(('chip','M16.11 CHECK - STM ID only, no clicks',INPUT))
         else:
             entries += [('observe', 'X710 - inspect touch and PCIe (read only)', IO_TAGS[0]),
                         ('identify', 'X710 - read STM ID and inspect PCIe', IO_TAGS[1])]
@@ -160,6 +162,24 @@ def menu_from(old, timing_test=False, bands=False, io_probe=False, touch_id=None
     for key, title in [('reset', 'Restart'), ('shutdown', 'Power off')]:
         menu += f'[[entry]]\nid = "{key}"\ntitle = "{title}"\ntype = "action"\naction = "{key}"\n'
     return menu.encode('ascii')
+
+
+def id_first_menu(raw):
+    """Publish only the M16.11 ID check and unchanged M16.6 observer."""
+    check(sha(raw) == LAB_MENU, 'expected exact M16.11 lab template')
+    lab = tomllib.loads(raw.decode('ascii'))
+    sep = b'[[entry]]\n'
+    header, observer, _, chip, _, _ = raw.split(sep)
+    # Set rotation later than the timeout to avoid misleading highlights
+    # on machines where UEFI reports no physical keyboard.
+    header = header.replace(b'default = "xnu"', b'default = "chip"\nrotate = 10')
+    out = sep.join((header, chip, observer))
+    menu = tomllib.loads(out.decode('ascii'))
+    expected = dict(lab, boot=dict(default='chip', timeout=3, rotate=10),
+                    entry=[lab['entry'][2], lab['entry'][0]])
+    check(menu == expected and [e['id'] for e in menu['entry']] == ['chip','xnu'], 'ID-only menu drift')
+    check(sha(out) == ID_FIRST_MENU and b'xi=5' not in out and b'data-reset' not in out, 'ID-only release content')
+    return out
 
 
 def unpack_boot(boot):
@@ -232,7 +252,7 @@ def bands_kernel(stage, payload, io_probe=False, paired=False, board=False, inpu
     if board:
         check(paired and BOARD.encode() in k and b' board2 ' in k,'missing board inventory')
     if input_trial:
-        check(all(x in k for x in (INPUT.encode(),b'[x710 input2]',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut')), 'missing trial input')
+        check(all(x in k for x in (INPUT.encode(),b'[x710 input2]',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut')), 'missing trial input')
     for key, name in [('data_ramdisk', 'scratch-data.img'), ('trust_cache', KERNEL+'.trustcache'),
                       ('gpu_addon', ADDON)]:
         check(sha((payload/name).read_bytes()) == ci[key+'_sha256'], 'review changed CI payload: '+name)
@@ -242,7 +262,8 @@ def bands_kernel(stage, payload, io_probe=False, paired=False, board=False, inpu
     return k
 
 
-def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, touch_id=None, paired=False, board=False, input_trial=False):
+def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, touch_id=None, paired=False, board=False, input_trial=False, id_first=False):
+    check(not id_first or input_trial, '--id-first requires --input-trial')
     check(not input_trial or board, 'input trial requires board profile')
     check(not board or paired, "--board requires --paired")
     check(not board or touch_id is None, 'board profile forbids active touch tests')
@@ -256,7 +277,7 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
     if io_probe:
         version = 'M16.6' if board else ('M16.5' if paired else 'M16.4')
     if input_trial:
-        version = 'M16.10'
+        version = 'M16.11'
     header, shim, packed, dtb = unpack_boot(boot)
     original = split_chunks(packed)
     dest.mkdir(exist_ok=False, parents=True)
@@ -275,6 +296,8 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
         before = files(root)
         allowed = {'EFI/UniXNU/unixnu.toml', 'EFI/UniXNU/Payloads/'+ADDON}
         menu = menu_from((directory/'unixnu.toml').read_bytes(), timing_test, bool(bands), io_probe, touch_id, paired, board, input_trial)
+        if id_first:
+            menu = id_first_menu(menu)
         if bands:
             (payload/KERNEL).write_bytes(bands_kernel(bands, payload, io_probe, paired, board, input_trial))
             allowed.add('EFI/UniXNU/Payloads/'+KERNEL)
@@ -329,15 +352,18 @@ def build(source, tiano, dest, timing_test=False, bands=None, io_probe=False, to
             i, chunk = item
             check(convert(tiano, chunk, False) == chunk_at(i), f'final chunk {i}')
         list(pool.map(verify, enumerate(split_chunks(p2))))
+    config = tomllib.loads(menu.decode('ascii'))
+    defaults = [e for e in config['entry'] if e['id'] == config['boot']['default']]
+    check(len(defaults) == 1 and defaults[0]['type'] == 'xnu', 'invalid default entry')
     info = dict(version=version, base_commit=ORIGIN, source_boot_sha256=R10, boot_image=img.name,
                 boot_bytes=img.stat().st_size, boot_sha256=sha(img.read_bytes()), dtb_sha256=sha(dtb),
                 fat_sha256=sha(fat.read_bytes()), menu_sha256=sha(menu), payload=files(payload),
                 chunks_verified=COUNT, changed_chunks=sum(a != b for a,b in zip(original,chunks)),
-                default_args=tomllib.loads(menu.decode())['entry'][0]['args'], hardware_tested=False)
+                default_args=defaults[0]['args'], hardware_tested=False)
     if io_probe:
         info.update(touch_id=touch_id, x710_wifi_firmware_added=False, touch_hid_enabled=False)
     if input_trial:
-        info.update(input_trial='opt-in',pointer_tested=False,keyboard_tested=False)
+        info.update(input_trial='id-only' if id_first else 'opt-in',pointer_tested=False,keyboard_tested=False)
     (dest/'manifest.json').write_text(json.dumps(info, indent=2)+'\n')
     print('PASS 256/256', info['version'], info['boot_sha256'], info['boot_bytes'])
 
@@ -353,7 +379,8 @@ if __name__ == '__main__':
     parser.add_argument('--touch-id', type=lambda s:int(s,0), help='previously measured STM ID for the optional event test')
     parser.add_argument('--paired', action='store_true', help='M16.5 A/B for aligned 64-bit framebuffer writes')
     parser.add_argument('--board', action='store_true', help='M16.6 read-only SM-X710 resource check')
-    parser.add_argument('--input-trial',action='store_true',help='M16.10 input and separate ID-only tests, default M16.6 observer')
+    parser.add_argument('--input-trial',action='store_true',help='M16.11 laboratory template with separate input and ID tests')
+    parser.add_argument('--id-first',action='store_true',help='publish only the default STM ID check and M16.6 observer')
     options = parser.parse_args()
     build(options.source, options.tiano, options.dest, options.timing_test,
-          options.io_stage or options.bands, bool(options.io_stage), options.touch_id, options.paired, options.board, options.input_trial)
+          options.io_stage or options.bands, bool(options.io_stage), options.touch_id, options.paired, options.board, options.input_trial, options.id_first)

@@ -51,7 +51,8 @@ def verify(dest, source, loader, codec, bands=None):
     payload = extract / 'Payloads'
     old = json.loads((source/'m15g-r10_manifest.json').read_bytes())
     assert b.files(payload) == info['payload']
-    trial = info['version'] == 'M16.10'
+    trial = info['version'] == 'M16.11'
+    id_first = trial and info['input_trial'] == 'id-only'
     board = trial or info['version'] == 'M16.6'
     paired = board or info['version'] == 'M16.5'
     io_probe = paired or info['version'] == 'M16.4'
@@ -72,11 +73,12 @@ def verify(dest, source, loader, codec, bands=None):
         assert after[-1][:2] == (b.JOB, 0o644)
         print('PASS all 364 existing addon entries and modes unchanged, 1 added')
     new = tomllib.loads((extract/'unixnu.toml').read_text())
-    assert new['boot'] == {'default':'xnu', 'timeout':3} and not new['kits']['autoload']
+    expected_boot = {'default':'chip', 'timeout':3, 'rotate':10} if id_first else {'default':'xnu', 'timeout':3}
+    assert new['boot'] == expected_boot and not new['kits']['autoload']
     extra = []
     if io_probe:
         if board:
-            if trial:extra=['chip']
+            if trial and not id_first:extra=['chip']
             assert info['touch_id'] is None
             assert info['touch_hid_enabled'] is False and info['x710_wifi_firmware_added'] is False
         else:
@@ -94,14 +96,16 @@ def verify(dest, source, loader, codec, bands=None):
             if board:
                 assert b.BOARD.encode() in k and b' board2 ' in k
                 if trial:
-                    assert info['input_trial']=='opt-in' and not info['pointer_tested'] and not info['keyboard_tested']
-                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
+                    assert info['input_trial'] in ('id-only','opt-in') and not info['pointer_tested'] and not info['keyboard_tested']
+                    assert info['menu_sha256'] == (b.ID_FIRST_MENU if id_first else b.LAB_MENU)
+                    assert all(x in k for x in (b.INPUT.encode(),b'[x710 input2]',b' pwr=%08x.%08x/%08x.%08x tries=%03x',b'idtry=%u nack=%u',b'retries=%u',b' lines=%x%x%x%x check=%u fail=%x',b'SM-X710 Finger Pointer',b'SM-X710 Accessibility Shortcut'))
             assert info['default_args'] == new['entry'][0]['args']
-    assert [e['id'] for e in new['entry']] == ['xnu','control',*extra,'reset','shutdown']
+    ids = ['chip','xnu'] if id_first else ['xnu','control',*extra,'reset','shutdown']
+    assert [e['id'] for e in new['entry']] == ids
     for entry in new['entry'][2+len(extra):]:
         assert entry['type'] == 'action' and entry['action'] == entry['id']
     lines = [e['args'] for e in new['entry'][:2]]
-    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.10')
+    assert info['version'] in ('M16.1','M16.2','M16.3','M16.4','M16.5','M16.6','M16.11')
     timing_test = info['version'] == 'M16.2'
     tags = ['X710M162','X710M162C'] if timing_test else [b.ON,b.OFF]
     if bands:
@@ -109,6 +113,8 @@ def verify(dest, source, loader, codec, bands=None):
         if board:
             live = (b.BOARD,b.INPUT) if trial else (b.BOARD,b.PAIRED)
         tags = (live if io_probe else b.BAND_TAGS) + ((b.INPUT,) if trial else b.IO_TAGS[:len(extra)])
+        if id_first:
+            tags = (b.INPUT,b.BOARD)
     for e, tag in zip(new['entry'], tags):
         assert e['type'] == 'xnu' and e['path'] == 'Payloads/kernel.macho' and e['initrd'] == 'Payloads/scratch-data.img'
         expected = old['default_args'].replace('build-tag=X710r10', 'log-power=1 build-tag='+tag)
@@ -132,7 +138,7 @@ def verify(dest, source, loader, codec, bands=None):
     assert 'data-reset' not in str(new) and 'gpu-power=0' not in str(new)
     print('PASS desktop and selected diagnostics, distinct tags and no reset of Data')
     service_test(after[-1][2], [*lines,old['default_args']], timing_test or bool(bands))
-    if trial:
+    if trial and not id_first:
         service_test(after[-1][2], [new['entry'][2]['args'],lines[0],old['default_args']],True)
     elif extra:
         active = [e['args'] for e in new['entry'][2:-2]]
